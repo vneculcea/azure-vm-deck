@@ -2,7 +2,7 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
-$script:Version = '1.3.1'
+$script:Version = '1.5.0'
 trap {
     try { Add-Content -Path (Join-Path $env:LOCALAPPDATA 'AzureVmDeck\error.log') -Value ("{0}  {1}" -f (Get-Date), $_) } catch { }
     [System.Windows.Forms.MessageBox]::Show("Azure VM Deck hit an error:`n`n$_", 'Azure VM Deck', 'OK', 'Error') | Out-Null
@@ -16,6 +16,29 @@ using System.Windows.Forms;
 
 public static class DeckNative {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+    public static System.Drawing.Bitmap CaptureWindow(IntPtr hwnd, int w, int h) {
+        if (hwnd == IntPtr.Zero || w < 16 || h < 16) return null;
+        System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(w, h);
+        bool ok;
+        using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp)) { IntPtr dc = g.GetHdc(); ok = PrintWindow(hwnd, dc, 2); g.ReleaseHdc(dc); }
+        if (!ok) { bmp.Dispose(); return null; }
+        return bmp;
+    }
+    public static bool IsBlank(System.Drawing.Bitmap b) {
+        int lit = 0;
+        for (int i = 1; i < 10; i++) for (int j = 1; j < 10; j++) {
+            System.Drawing.Color c = b.GetPixel(b.Width * i / 10, b.Height * j / 10);
+            if (c.R + c.G + c.B > 40) lit++;
+        }
+        return lit < 3;
+    }
+    public static System.Drawing.Bitmap Thumbnail(System.Drawing.Bitmap src, int maxW) {
+        int w = Math.Min(maxW, src.Width); int h = Math.Max(1, src.Height * w / src.Width);
+        System.Drawing.Bitmap t = new System.Drawing.Bitmap(w, h);
+        using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(t)) { g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic; g.DrawImage(src, 0, 0, w, h); }
+        return t;
+    }
 }
 
 [ComImport, Guid("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
@@ -24,6 +47,8 @@ public interface IMsTscAxEvents {
     [DispId(2)] void OnConnected();
     [DispId(3)] void OnLoginComplete();
     [DispId(4)] void OnDisconnected(int discReason);
+    [DispId(5)] void OnEnterFullScreenMode();
+    [DispId(6)] void OnLeaveFullScreenMode();
 }
 
 [ClassInterface(ClassInterfaceType.None)]
@@ -34,6 +59,10 @@ public class DeckRdpSink : IMsTscAxEvents {
     public void OnConnected() { }
     public void OnLoginComplete() { LoggedOn = true; }
     public void OnDisconnected(int discReason) { Reason = discReason; }
+    public volatile bool InFullScreen;
+    public volatile bool FullScreenChanged;
+    public void OnEnterFullScreenMode() { InFullScreen = true; FullScreenChanged = true; }
+    public void OnLeaveFullScreenMode() { InFullScreen = false; FullScreenChanged = true; }
 }
 
 [ComImport, Guid("302D8188-0052-4807-806A-362B628F9AC5"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -78,8 +107,14 @@ $script:BastionAllAt = [datetime]::MinValue
 $script:AutoConnect = @{}
 $script:Workspaces = New-Object System.Collections.ArrayList
 $script:LastWorkspace = $null
+$script:Update = $null
+$script:Others = [ordered]@{}
+$script:CompPath = Join-Path $script:AppDir 'computers.json'
+$script:Computers = New-Object System.Collections.ArrayList
+$script:UpdateRepo = 'vneculcea/azure-vm-deck'
+$script:RunVersion = if ($env:AZVMDECK_FAKE_VERSION) { $env:AZVMDECK_FAKE_VERSION } else { $script:Version }
 $script:PrefPath = Join-Path $script:AppDir 'prefs.json'
-$script:Prefs = @{ HideBastionWindowNotice = $false }
+$script:Prefs = @{ HideBastionWindowNotice = $false; UpdateFeedUrl = ''; SkipVersion = '' }
 $script:ExtProcs = New-Object System.Collections.ArrayList
 New-Item -ItemType Directory -Force -Path $script:RdpDir | Out-Null
 $script:Settings  = @{}
@@ -117,7 +152,7 @@ function Load-Settings {
         try {
             $o = Get-Content -Raw -Path $script:SetPath | ConvertFrom-Json
             foreach ($p in $o.PSObject.Properties) {
-                $script:Settings[$p.Name] = @{ Auth = $p.Value.Auth; User = $p.Value.User; Host = $p.Value.Host; Route = $(if ($p.Value.Route -and $p.Value.Route -ne 'Auto') { $p.Value.Route } else { 'Ask' }); Bastion = [string]$p.Value.Bastion }
+                $script:Settings[$p.Name] = @{ Auth = $p.Value.Auth; User = $p.Value.User; Host = $p.Value.Host; Route = $(if ($p.Value.Route -and $p.Value.Route -ne 'Auto') { $p.Value.Route } else { 'Ask' }); Bastion = [string]$p.Value.Bastion; SshAuth = [string]$p.Value.SshAuth; KeyFile = [string]$p.Value.KeyFile }
             }
         } catch { }
     }
@@ -140,7 +175,7 @@ function Get-Login($vm) {
     $auth = 'Local'
     if ($vm.os -eq 'Linux') { $auth = 'SSH' }
     elseif (@($vm.ext) -match 'AADLoginForWindows') { $auth = 'Entra' }
-    return @{ Auth = $auth; User = ''; Host = ''; Route = 'Ask'; Bastion = '' }
+    return @{ Auth = $auth; User = ''; Host = ''; Route = 'Ask'; Bastion = ''; SshAuth = ''; KeyFile = '' }
 }
 
 function Get-RouteLabel($login) {
@@ -153,9 +188,206 @@ function Load-Prefs {
 }
 function Save-Prefs { $script:Prefs | ConvertTo-Json | Set-Content -Path $script:PrefPath -Encoding UTF8 }
 
+function Get-Entry($key) {
+    if (-not $key) { return $null }
+    if ($script:Vms.Contains($key)) { return $script:Vms[$key] }
+    if ($script:Others.Contains($key)) { return $script:Others[$key] }
+    return $null
+}
+
+# ---------------- Other computers (added by hand: RDP, SSH or VNC) ----------------
+function Load-Computers {
+    $script:Computers = New-Object System.Collections.ArrayList
+    if (Test-Path $script:CompPath) {
+        try {
+            foreach ($o in @((Get-Content -Raw $script:CompPath | ConvertFrom-Json) | ForEach-Object { $_ })) {
+                [void]$script:Computers.Add([pscustomobject]@{ id = [string]$o.id; name = [string]$o.name; address = [string]$o.address; port = [int]$o.port
+                                                               type = [string]$o.type; user = [string]$o.user; sshAuth = [string]$o.sshAuth; keyFile = [string]$o.keyFile })
+            }
+        } catch { }
+    }
+    Build-Others
+}
+function Save-Computers { ConvertTo-Json -InputObject @($script:Computers) -Depth 4 | Set-Content -Path $script:CompPath -Encoding UTF8; Build-Others }
+function Build-Others {
+    $script:Others = [ordered]@{}
+    foreach ($e in $script:Computers) {
+        $os = switch ($e.type) { 'VNC' { 'VNC' } 'SSH' { 'SSH' } default { 'Remote Desktop' } }
+        $script:Others["other:$($e.id)"] = [pscustomobject]@{ id = "other:$($e.id)"; name = $e.name; IsOther = $true; Entry = $e; power = 'VM running'; os = $os
+            pip = $e.address; priv = ''; size = ''; rg = ''; loc = ''; subName = 'Other computers'; user = ''; comp = ''; nic = ''; ext = @() }
+    }
+}
+
+function Edit-Computer($e) {
+    $isNew = -not $e
+    $f = New-Dialog $(if ($isNew) { 'Add a computer' } else { "Edit $($e.name)" }) 504 400
+    $types = [ordered]@{ 'RDP' = 'Remote Desktop (Windows PCs and servers)'; 'SSH' = 'SSH (Linux, Mac Remote Login, network devices)'; 'VNC' = 'VNC (Mac Screen Sharing, Raspberry Pi, Linux desktops)' }
+    $defPort = @{ RDP = 3389; SSH = 22; VNC = 5900 }
+    $mk = { param($t, $y) $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.SetBounds(12, $y + 4, 110, 20); $f.Controls.Add($l) }
+    & $mk 'Name:' 12;     $tn = New-Object System.Windows.Forms.TextBox; $tn.SetBounds(130, 12, 360, 24)
+    & $mk 'Type:' 46;     $ct = New-Object System.Windows.Forms.ComboBox; $ct.DropDownStyle = 'DropDownList'; $ct.SetBounds(130, 46, 360, 24); foreach ($x in $types.Values) { [void]$ct.Items.Add($x) }
+    & $mk 'Address:' 80;  $ta = New-Object System.Windows.Forms.TextBox; $ta.SetBounds(130, 80, 260, 24)
+    $lp = New-Object System.Windows.Forms.Label; $lp.Text = 'Port:'; $lp.SetBounds(398, 84, 36, 20); $tp = New-Object System.Windows.Forms.TextBox; $tp.SetBounds(436, 80, 54, 24)
+    & $mk 'Username:' 114; $tu = New-Object System.Windows.Forms.TextBox; $tu.SetBounds(130, 114, 360, 24)
+    & $mk 'SSH sign-in:' 148; $cs = New-Object System.Windows.Forms.ComboBox; $cs.DropDownStyle = 'DropDownList'; $cs.SetBounds(130, 148, 150, 24); [void]$cs.Items.AddRange(@('Password', 'SSH key file'))
+    $tk = New-Object System.Windows.Forms.TextBox; $tk.SetBounds(286, 148, 140, 24)
+    $bk = New-Object System.Windows.Forms.Button; $bk.Text = 'Browse...'; $bk.SetBounds(430, 147, 60, 26)
+    $help = New-Object System.Windows.Forms.Label; $help.SetBounds(12, 186, 478, 160)
+    $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Save'; $ok.SetBounds(314, 360, 85, 28); $ok.DialogResult = 'OK'
+    $ca = New-Object System.Windows.Forms.Button; $ca.Text = 'Cancel'; $ca.SetBounds(405, 360, 85, 28); $ca.DialogResult = 'Cancel'
+    $f.Controls.AddRange(@($tn, $ct, $ta, $lp, $tp, $tu, $cs, $tk, $bk, $help, $ok, $ca)); $f.AcceptButton = $ok; $f.CancelButton = $ca
+    if ($e) { $tn.Text = $e.name; $ta.Text = $e.address; $tp.Text = [string]$e.port; $tu.Text = $e.user; $tk.Text = $e.keyFile; $ct.SelectedIndex = [Math]::Max(0, [array]::IndexOf(@($types.Keys), $e.type)); $cs.SelectedIndex = $(if ($e.sshAuth -eq 'Key') { 1 } else { 0 }) }
+    else { $ct.SelectedIndex = 0; $cs.SelectedIndex = 0; $tp.Text = '3389' }
+    $script:EditLastType = @($types.Keys)[$ct.SelectedIndex]
+    $upd = {
+        $k = @($types.Keys)[$ct.SelectedIndex]
+        if ($tp.Text -eq [string]$defPort[$script:EditLastType] -or -not $tp.Text) { $tp.Text = [string]$defPort[$k] }
+        $script:EditLastType = $k
+        $isSsh = ($k -eq 'SSH'); $cs.Enabled = $isSsh; $tk.Enabled = $isSsh -and $cs.SelectedIndex -eq 1; $bk.Enabled = $tk.Enabled
+        $tu.Enabled = ($k -ne 'VNC')
+        $help.Text = switch ($k) {
+            'RDP' { "Windows Pro, Enterprise or Server with Remote Desktop turned on (Settings > System > Remote Desktop). Opens in a tab like Azure VMs. Username is optional - you'll be asked when you connect, and can save the password." }
+            'SSH' { "Opens in an SSH console window. For a Mac, turn on System Settings > General > Sharing > Remote Login. With 'SSH key file', pick the private key (for example a .pem file)." }
+            'VNC' { "For a Mac: turn on System Settings > General > Sharing > Screen Sharing. Connects with RealVNC Viewer (the app offers to install it), which can sign in with your Mac username and password. Other VNC viewers need 'VNC viewers may control screen with password' turned on (click the (i) next to Screen Sharing).`n`nTo reach a computer at home from anywhere, install Tailscale on both computers and use the Mac's Tailscale address (100.x.x.x)." }
+        }
+    }
+    $ct.add_SelectedIndexChanged($upd); $cs.add_SelectedIndexChanged($upd); & $upd
+    $bk.add_Click({ $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Choose your SSH private key'; $d.Filter = 'Key files|*.pem;*.key;id_*;*.ppk|All files|*.*'; if ($d.ShowDialog() -eq 'OK') { $tk.Text = $d.FileName } })
+    while ($true) {
+        if ($f.ShowDialog($script:Form) -ne 'OK') { return }
+        $port = 0
+        if (-not $tn.Text.Trim() -or -not $ta.Text.Trim() -or -not [int]::TryParse($tp.Text.Trim(), [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+            [System.Windows.Forms.MessageBox]::Show('Enter a name, an address and a port between 1 and 65535.', 'Azure VM Deck') | Out-Null; continue
+        }
+        break
+    }
+    if ($isNew) { $e = [pscustomobject]@{ id = [guid]::NewGuid().ToString('N'); name = ''; address = ''; port = 0; type = ''; user = ''; sshAuth = ''; keyFile = '' }; [void]$script:Computers.Add($e) }
+    $e.name = $tn.Text.Trim(); $e.address = $ta.Text.Trim(); $e.port = $port; $e.type = @($types.Keys)[$ct.SelectedIndex]; $e.user = $tu.Text.Trim()
+    $e.sshAuth = $(if ($e.type -eq 'SSH') { if ($cs.SelectedIndex -eq 1) { 'Key' } else { 'Password' } } else { '' }); $e.keyFile = $tk.Text.Trim()
+    Save-Computers; Fill-Grid
+    Log ("{0} {1}." -f $e.name, $(if ($isNew) { 'added to Other computers' } else { 'updated' }))
+}
+
+function Remove-Computers {
+    $sel = @(Get-SelectedVms | Where-Object { $_.IsOther })
+    if ($sel.Count -eq 0) { Log 'Select a computer under Other computers first.'; return }
+    if ([System.Windows.Forms.MessageBox]::Show("Remove $(($sel | ForEach-Object { $_.name }) -join ', ') from Other computers?", 'Azure VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
+    foreach ($x in $sel) { [void]$script:Computers.Remove($x.Entry); Remove-Cred $x.id.ToLower() }
+    Save-Computers; Fill-Grid
+}
+
+function Find-VncViewer {
+    foreach ($p in @("$env:ProgramFiles\RealVNC\VNC Viewer\vncviewer.exe", "${env:ProgramFiles(x86)}\RealVNC\VNC Viewer\vncviewer.exe", "$env:ProgramFiles\RealVNC\RealVNC Viewer\vncviewer.exe",
+                     "$env:ProgramFiles\TigerVNC\vncviewer.exe", "$env:ProgramFiles\TigerVNC Viewer\vncviewer.exe", "$env:ProgramFiles\uvnc bvba\UltraVNC\vncviewer.exe", "$env:ProgramFiles\TightVNC\tvnviewer.exe")) {
+        if ($p -and (Test-Path $p)) { return $p }
+    }
+    $g = Get-Command vncviewer.exe -ErrorAction SilentlyContinue
+    if ($g) { return $g.Source }
+    return $null
+}
+
+function Start-Vnc($v) {
+    $e = $v.Entry
+    $viewer = Find-VncViewer
+    if (-not $viewer) {
+        if ([System.Windows.Forms.MessageBox]::Show("Connecting to $($v.name) needs a VNC viewer. Install RealVNC Viewer (free) now? Windows may ask for admin rights.`n`nConnect again once it finishes.", 'Azure VM Deck', 'YesNo', 'Question') -eq 'Yes') {
+            Start-Process powershell.exe -ArgumentList '-NoProfile -Command winget install --exact --id RealVNC.VNCViewer --accept-source-agreements --accept-package-agreements; Read-Host Done - press Enter to close'
+        }
+        return
+    }
+    $target = if ($e.port -and $e.port -ne 5900) { "$($e.address)::$($e.port)" } else { $e.address }
+    Start-Process $viewer -ArgumentList $target
+    Log ("Opened {0} ({1}) in {2}." -f $v.name, $target, [IO.Path]::GetFileNameWithoutExtension($viewer))
+}
+
+function Connect-Other($v, [bool]$separate) {
+    $e = $v.Entry
+    switch ($e.type) {
+        'VNC' { Start-Vnc $v }
+        'SSH' {
+            $login = @{ Auth = 'SSH'; User = $e.user; SshAuth = $e.sshAuth; KeyFile = $e.keyFile; Route = 'Direct'; Host = '' }
+            $login = Ensure-SshLogin $v $login $false
+            if ($login) { Connect-Ssh $v $login 'Direct' $e.address ([int]$e.port) }
+        }
+        default {
+            $login = @{ Auth = 'Other'; User = $e.user; Host = ''; Route = 'Direct'; Bastion = '' }
+            $clsid = Get-RdpClsid
+            $addrp = if ($e.port -and $e.port -ne 3389) { "$($e.address):$($e.port)" } else { $e.address }
+            if ($separate -or -not $clsid) { Connect-External $v $login $addrp; return }
+            $creds = Get-Creds $v $login
+            if (-not $creds) { return }
+            Open-Session $v $login $e.address $creds $clsid $null ([int]$e.port)
+        }
+    }
+}
+
+# ---------------- SSH ----------------
+function Q([string]$x) { return "'" + ($x -replace "'", "''") + "'" }
+
+function Start-Console([string]$title, [string]$cmd) {
+    $full = "`$Host.UI.RawUI.WindowTitle = $(Q $title)`r`n$cmd"
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($full))
+    Start-Process powershell.exe -ArgumentList "-NoExit -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc"
+}
+
+function Show-SshPrompt($v, $login, [bool]$allowEntra) {
+    $f = New-Dialog "SSH sign-in - $($v.name)" 470 260
+    $l1 = New-Object System.Windows.Forms.Label; $l1.Text = 'Username:'; $l1.SetBounds(12, 16, 90, 20)
+    $tu = New-Object System.Windows.Forms.TextBox; $tu.Text = $login.User; $tu.SetBounds(110, 12, 348, 24)
+    $r1 = New-Object System.Windows.Forms.RadioButton; $r1.Text = 'Password (typed in the SSH window)'; $r1.SetBounds(12, 50, 440, 22)
+    $r2 = New-Object System.Windows.Forms.RadioButton; $r2.Text = 'SSH key file:'; $r2.SetBounds(12, 78, 110, 22)
+    $tk = New-Object System.Windows.Forms.TextBox; $tk.Text = $login.KeyFile; $tk.SetBounds(124, 78, 264, 24)
+    $bk = New-Object System.Windows.Forms.Button; $bk.Text = 'Browse...'; $bk.SetBounds(392, 77, 66, 26)
+    $r3 = New-Object System.Windows.Forms.RadioButton; $r3.Text = 'Microsoft Entra ID (VM has Entra sign-in for Linux turned on)'; $r3.SetBounds(12, 108, 440, 22); $r3.Visible = $allowEntra
+    $cr = New-Object System.Windows.Forms.CheckBox; $cr.Text = 'Remember for this machine'; $cr.Checked = $true; $cr.SetBounds(12, 146, 300, 22)
+    $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Connect'; $ok.SetBounds(282, 214, 85, 30); $ok.DialogResult = 'OK'
+    $ca = New-Object System.Windows.Forms.Button; $ca.Text = 'Cancel'; $ca.SetBounds(373, 214, 85, 30); $ca.DialogResult = 'Cancel'
+    switch ($login.SshAuth) { 'Key' { $r2.Checked = $true } 'Entra' { if ($allowEntra) { $r3.Checked = $true } else { $r1.Checked = $true } } default { $r1.Checked = $true } }
+    $bk.add_Click({ $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Choose your SSH private key'; $d.Filter = 'Key files|*.pem;*.key;id_*|All files|*.*'; if ($d.ShowDialog() -eq 'OK') { $tk.Text = $d.FileName; $r2.Checked = $true } })
+    $f.Controls.AddRange(@($l1, $tu, $r1, $r2, $tk, $bk, $r3, $cr, $ok, $ca)); $f.AcceptButton = $ok; $f.CancelButton = $ca
+    while ($true) {
+        if ($f.ShowDialog($script:Form) -ne 'OK') { return $null }
+        $auth = if ($r2.Checked) { 'Key' } elseif ($r3.Checked) { 'Entra' } else { 'Password' }
+        if ($auth -ne 'Entra' -and -not $tu.Text.Trim()) { [System.Windows.Forms.MessageBox]::Show('Enter the username to sign in with.', 'Azure VM Deck') | Out-Null; continue }
+        if ($auth -eq 'Key' -and -not (Test-Path $tk.Text.Trim())) { [System.Windows.Forms.MessageBox]::Show('Choose an SSH key file that exists.', 'Azure VM Deck') | Out-Null; continue }
+        return @{ User = $tu.Text.Trim(); SshAuth = $auth; KeyFile = $tk.Text.Trim(); Remember = $cr.Checked }
+    }
+}
+
+function Ensure-SshLogin($v, $login, [bool]$force) {
+    $ready = ($login.SshAuth -eq 'Entra' -and -not $v.IsOther) -or ($login.User -and ($login.SshAuth -eq 'Password' -or ($login.SshAuth -eq 'Key' -and $login.KeyFile -and (Test-Path $login.KeyFile))))
+    if ($ready -and -not $force) { return $login }
+    $p = Show-SshPrompt $v $login (-not $v.IsOther)
+    if (-not $p) { return $null }
+    $login.User = $p.User; $login.SshAuth = $p.SshAuth; $login.KeyFile = $p.KeyFile
+    if ($p.Remember) {
+        if ($v.IsOther) { $v.Entry.user = $p.User; $v.Entry.sshAuth = $p.SshAuth; $v.Entry.keyFile = $p.KeyFile; Save-Computers }
+        else {
+            $cur = Get-Login $v
+            $script:Settings[$v.id.ToLower()] = @{ Auth = 'SSH'; User = $p.User; Host = $cur.Host; Route = $cur.Route; Bastion = $cur.Bastion; SshAuth = $p.SshAuth; KeyFile = $p.KeyFile }
+            Save-Settings
+        }
+        Fill-Grid
+    }
+    return $login
+}
+
+function Connect-Ssh($v, $login, [string]$route, [string]$addr, [int]$port) {
+    if (-not $port) { $port = 22 }
+    if ($login.SshAuth -eq 'Entra') {
+        $parts = $v.id -split '/'
+        $cmd = "az config set extension.use_dynamic_install=yes_without_prompt -o none 2>`$null`r`naz ssh vm --resource-group $(Q $v.rg) --name $(Q $v.name) --subscription $($parts[2])" + $(if ($route -eq 'Private') { ' --prefer-private-ip' } else { '' })
+    } else {
+        $key = if ($login.SshAuth -eq 'Key') { "-i $(Q $login.KeyFile) " } else { '' }
+        $cmd = "ssh $key-p $port $(Q ("$($login.User)@$addr"))"
+    }
+    Start-Console "SSH - $($v.name)" $cmd
+    Log ("SSH window opened for {0} ({1})." -f $v.name, $(switch ($login.SshAuth) { 'Key' { 'SSH key' } 'Entra' { 'Entra ID' } default { 'password' } }))
+}
+
 function Get-SelectedVms {
     $list = @()
-    foreach ($r in $script:Grid.SelectedRows) { if ($r.Tag -and $script:Vms.Contains($r.Tag)) { $list += $script:Vms[$r.Tag] } }
+    foreach ($r in $script:Grid.SelectedRows) { $x = Get-Entry $r.Tag; if ($x) { $list += $x } }
     return $list
 }
 
@@ -228,12 +460,21 @@ function Fill-Grid {
     $script:Grid.Rows.Clear()
     $filter = $script:SearchBox.Text.Trim()
     $onlyFav = $script:FavOnly.Checked
-    $keys = @($script:Vms.Keys) | Sort-Object @{ Expression = { -not $script:Favs.Contains($_) } }, @{ Expression = { $script:Vms[$_].name } }
+    $keys = @(@($script:Vms.Keys) + @($script:Others.Keys)) | Sort-Object @{ Expression = { -not $script:Favs.Contains($_) } }, @{ Expression = { $script:Others.Contains($_) } }, @{ Expression = { (Get-Entry $_).name } }
     foreach ($key in $keys) {
-        $v = $script:Vms[$key]
+        $v = Get-Entry $key
         $isFav = $script:Favs.Contains($key)
         if ($onlyFav -and -not $isFav) { continue }
-        if ($filter -and -not ("$($v.name) $($v.rg) $($v.subName) $($v.user) $($v.loc) $($v.os)" -like "*$filter*")) { continue }
+        if ($filter -and -not ("$($v.name) $($v.rg) $($v.subName) $($v.user) $($v.loc) $($v.os) $($v.pip)" -like "*$filter*")) { continue }
+        if ($v.IsOther) {
+            $star = if ($isFav) { [string][char]0x2605 } else { [string][char]0x2606 }
+            $i = $script:Grid.Rows.Add($star, $v.name, 'Other computer', $v.os, 'Direct', ("{0}:{1}" -f $v.Entry.address, $v.Entry.port), $v.os, '', '', '', 'Other computers', $v.Entry.user)
+            $row = $script:Grid.Rows[$i]; $row.Tag = $key
+            if ($isFav) { $row.Cells[0].Style.ForeColor = [System.Drawing.Color]::Goldenrod }
+            $row.Cells[2].Style.ForeColor = [System.Drawing.Color]::SteelBlue
+            if ($sel -contains $key) { $row.Selected = $true }
+            continue
+        }
         $login = Get-Login $v
         $state = if ($v.power) { $v.power -replace '^VM ', '' } else { 'unknown' }
         $ip = if ($v.pip) { $v.pip } else { $v.priv }
@@ -248,12 +489,14 @@ function Fill-Grid {
         if ($sel -contains $key) { $row.Selected = $true }
     }
     if ($sel.Count -eq 0) { $script:Grid.ClearSelection() }
-    $script:CountLabel.Text = "{0} of {1} VMs shown" -f $script:Grid.Rows.Count, $script:Vms.Count
+    $script:CountLabel.Text = "{0} of {1} shown" -f $script:Grid.Rows.Count, ($script:Vms.Count + $script:Others.Count)
 }
 
 # ---------------- Power actions ----------------
 function Invoke-VmAction([string]$verb, [string]$label, $list) {
     $vms = if ($list) { @($list) } else { @(Get-SelectedVms) }
+    if (@($vms | Where-Object { $_.IsOther }).Count) { Log 'Start, stop and restart only apply to Azure VMs - other computers were skipped.' }
+    $vms = @($vms | Where-Object { -not $_.IsOther })
     if ($vms.Count -eq 0) { Log 'Select one or more VMs first.'; return }
     if ($verb -ne 'start') {
         $names = ($vms | ForEach-Object { $_.name }) -join ', '
@@ -280,6 +523,7 @@ function Invoke-VmAction([string]$verb, [string]$label, $list) {
 function Show-LoginSettings {
     $vms = @(Get-SelectedVms)
     if ($vms.Count -ne 1) { Log 'Select exactly one VM to change how you sign in to it.'; return }
+    if ($vms[0].IsOther) { Edit-Computer $vms[0].Entry; return }
     $v = $vms[0]; $cur = Get-Login $v
     $f = New-Dialog "Connection settings - $($v.name)" 504 380
     $l1 = New-Object System.Windows.Forms.Label; $l1.Text = 'Sign in with:'; $l1.SetBounds(12, 16, 110, 20)
@@ -320,16 +564,25 @@ function Show-LoginSettings {
         $cbn.SelectedIndex = 0
         if (@($r.All).Count -eq 0) { [System.Windows.Forms.MessageBox]::Show('No Azure Bastion hosts were found in the subscriptions you can access.', 'Azure VM Deck') | Out-Null }
     })
-    $help = New-Object System.Windows.Forms.Label; $help.SetBounds(12, 196, 478, 130)
+    $l6 = New-Object System.Windows.Forms.Label; $l6.Text = 'SSH sign-in:'; $l6.SetBounds(12, 200, 115, 20)
+    $csh = New-Object System.Windows.Forms.ComboBox; $csh.DropDownStyle = 'DropDownList'; $csh.SetBounds(130, 196, 150, 24)
+    $sshModes = [ordered]@{ '' = 'Ask me'; 'Password' = 'Password'; 'Key' = 'SSH key file'; 'Entra' = 'Entra ID' }
+    foreach ($x in $sshModes.Values) { [void]$csh.Items.Add($x) }
+    $csh.SelectedIndex = [Math]::Max(0, [array]::IndexOf(@($sshModes.Keys), [string]$cur.SshAuth))
+    $tkf = New-Object System.Windows.Forms.TextBox; $tkf.Text = $cur.KeyFile; $tkf.SetBounds(286, 196, 140, 24)
+    $bkf = New-Object System.Windows.Forms.Button; $bkf.Text = 'Browse...'; $bkf.SetBounds(430, 195, 60, 26)
+    $bkf.add_Click({ $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Choose your SSH private key'; $d.Filter = 'Key files|*.pem;*.key;id_*|All files|*.*'; if ($d.ShowDialog() -eq 'OK') { $tkf.Text = $d.FileName; $csh.SelectedIndex = 2 } })
+    $help = New-Object System.Windows.Forms.Label; $help.SetBounds(12, 232, 478, 100)
     $upd = {
         $k = @($choices.Keys)[$cb.SelectedIndex]
         $tu.Enabled = ($k -in @('Local', 'Domain', 'SSH'))
+        $isS = ($k -eq 'SSH'); $csh.Enabled = $isS; $tkf.Enabled = $isS; $bkf.Enabled = $isS
         $help.Text = switch ($k) {
             'Local'  { "Uses an account that exists on the VM itself. Enter its username, or leave it blank and Windows asks. The app asks for the password and can remember it, encrypted, for your Windows account only." }
             'Entra'  { "Signs in with your Entra ID account (user@tenant). Connects by computer name ($($v.comp)), so the app adds a hosts entry the first time - Windows will ask for admin rights once. You need the 'Virtual Machine Administrator/User Login' role on the VM." }
             'Domain' { "For VMs joined to an Active Directory domain. Enter DOMAIN\username or user@domain." }
             'Ask'    { "Windows shows an empty sign-in box, so you can type any account each time." }
-            'SSH'    { "Opens an SSH session in a separate window (Linux VMs). Uses ssh.exe built into Windows." }
+            'SSH'    { "Opens SSH in a console window (Linux VMs). Sign in with a password, an SSH key file (for example the .pem Azure gave you), or Entra ID if the VM has Entra sign-in for Linux turned on." }
         }
         $help.Text += "`n`nAddress: leave blank to use the VM's public IP (or private IP if it has none). Automatic tests which ways work each time you connect and asks only if there's more than one. Azure Bastion needs the Standard SKU or higher with native client support turned on."
     }
@@ -338,10 +591,11 @@ function Show-LoginSettings {
     $cr.add_SelectedIndexChanged($updB); & $updB
     $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Save'; $ok.SetBounds(314, 340, 85, 28); $ok.DialogResult = 'OK'
     $ca = New-Object System.Windows.Forms.Button; $ca.Text = 'Cancel'; $ca.SetBounds(405, 340, 85, 28); $ca.DialogResult = 'Cancel'
-    $f.Controls.AddRange(@($l1, $cb, $l2, $tu, $l3, $th, $l4, $cr, $l5, $cbn, $bLoad, $help, $ok, $ca)); $f.AcceptButton = $ok; $f.CancelButton = $ca
+    $f.Controls.AddRange(@($l1, $cb, $l2, $tu, $l3, $th, $l4, $cr, $l5, $cbn, $bLoad, $l6, $csh, $tkf, $bkf, $help, $ok, $ca)); $f.AcceptButton = $ok; $f.CancelButton = $ca
     if ($f.ShowDialog($script:Form) -eq 'OK') {
         $script:Settings[$v.id.ToLower()] = @{ Auth = @($choices.Keys)[$cb.SelectedIndex]; User = $tu.Text.Trim(); Host = $th.Text.Trim()
-                                               Route = @($routes.Keys)[$cr.SelectedIndex]; Bastion = [string]$bList[$cbn.SelectedIndex] }
+                                               Route = @($routes.Keys)[$cr.SelectedIndex]; Bastion = [string]$bList[$cbn.SelectedIndex]
+                                               SshAuth = [string]@($sshModes.Keys)[$csh.SelectedIndex]; KeyFile = $tkf.Text.Trim() }
         $script:BastionFor.Remove($v.id.ToLower())
         Save-Settings; Fill-Grid
         Log ("Connection settings for {0} saved." -f $v.name)
@@ -612,9 +866,13 @@ function Start-BastionExternal($v, $b, [bool]$entra) {
 }
 
 function Start-BastionSsh($v, $b, $login) {
-    $auth = if ($login.User) { "--auth-type password --username '$($login.User)'" } else { '--auth-type AAD' }
-    $cmd = "az config set extension.use_dynamic_install=yes_without_prompt -o none; az network bastion ssh --name '$($b.name)' --resource-group '$($b.rg)' --subscription $($b.sub) --target-resource-id '$($v.id)' $auth"
-    Start-Process powershell.exe -ArgumentList "-NoExit -Command $cmd"
+    $auth = switch ($login.SshAuth) {
+        'Key'   { "--auth-type ssh-key --username $(Q $login.User) --ssh-key $(Q $login.KeyFile)" }
+        'Entra' { '--auth-type AAD' }
+        default { "--auth-type password --username $(Q $login.User)" }
+    }
+    $cmd = "az config set extension.use_dynamic_install=yes_without_prompt -o none 2>`$null`r`naz network bastion ssh --name $(Q $b.name) --resource-group $(Q $b.rg) --subscription $($b.sub) --target-resource-id $(Q $v.id) $auth"
+    Start-Console "SSH - $($v.name) (Bastion)" $cmd
     Log ("SSH window opened for {0} through Azure Bastion {1}" -f $v.name, $b.name)
 }
 
@@ -628,6 +886,7 @@ function Connect-VmSeparate {
 }
 
 function Connect-OneVm($v, [bool]$separate, [bool]$forceAsk) {
+    if ($v.IsOther) { Connect-Other $v $separate; return }
     if ($v.power -ne 'VM running') {
         $ans = [System.Windows.Forms.MessageBox]::Show("$($v.name) is $($v.power -replace '^VM ','').`n`nStart it now? Azure VM Deck will connect automatically when it's ready.", 'Azure VM Deck', 'YesNo', 'Question')
         if ($ans -eq 'Yes') { Start-AndConnect $v $separate }
@@ -637,7 +896,7 @@ function Connect-OneVm($v, [bool]$separate, [bool]$forceAsk) {
     if ($login.Host) { Connect-Route $v $login 'Direct' $separate; return }
     if (-not $forceAsk -and $login.Route -in @('Bastion', 'Direct', 'Private')) { Connect-Route $v $login $login.Route $separate; return }
     Log ("Checking how {0} can be reached..." -f $v.name)
-    $port = if ($v.os -eq 'Linux') { 22 } else { 3389 }
+    $port = if ($login.Auth -eq 'SSH') { 22 } else { 3389 }
     Start-Bg $script:ProbeWork @{ VmId = $v.id; Nic = $v.nic; Want = $login.Bastion; All = (Get-BastionCache); Port = $port
                                   PublicIp = $v.pip; PrivateIp = $v.priv; FindCode = $script:FindBastionWork.ToString() } {
         param($r, $c)
@@ -649,7 +908,7 @@ function Select-Route($v, $login, $r, [bool]$separate) {
     $key = $v.id.ToLower()
     if ($r.Bastion) { $script:BastionFor[$key] = $r.Bastion }
     if ($null -ne $r.All) { $script:BastionAll = @($r.All); $script:BastionAllAt = Get-Date }
-    $port = if ($v.os -eq 'Linux') { 22 } else { 3389 }
+    $port = if ($login.Auth -eq 'SSH') { 22 } else { 3389 }
     $entraBastion = ($login.Auth -eq 'Entra')
     $opts = New-Object System.Collections.ArrayList
     $bNote = if ($r.Bastion) { "Most secure - through Bastion '$($r.Bastion.name)'." + $(if ($entraBastion) { ' Opens in a separate window (Microsoft requires this for Entra ID sign-in over Bastion).' } else { '' }) } else { $r.BastionErr }
@@ -672,7 +931,7 @@ function Select-Route($v, $login, $r, [bool]$separate) {
         $route = $pick.Route
         if ($pick.Remember) {
             $cur = Get-Login $v
-            $script:Settings[$key] = @{ Auth = $cur.Auth; User = $cur.User; Host = $cur.Host; Route = $route; Bastion = $cur.Bastion }
+            $script:Settings[$key] = @{ Auth = $cur.Auth; User = $cur.User; Host = $cur.Host; Route = $route; Bastion = $cur.Bastion; SshAuth = $cur.SshAuth; KeyFile = $cur.KeyFile }
             Save-Settings; Fill-Grid
         }
     }
@@ -742,7 +1001,7 @@ function Connect-Route($v, $login, [string]$route, [bool]$separate) {
             param($r, $c)
             if (-not $r.Bastion) { Log ("{0}: {1}" -f $c.Vm.name, $r.Error); [System.Windows.Forms.MessageBox]::Show($r.Error, 'Azure VM Deck') | Out-Null; return }
             $b = $r.Bastion
-            if ($c.Login.Auth -eq 'SSH') { Start-BastionSsh $c.Vm $b $c.Login; return }
+            if ($c.Login.Auth -eq 'SSH') { $lg = Ensure-SshLogin $c.Vm $c.Login $false; if ($lg) { Start-BastionSsh $c.Vm $b $lg }; return }
             if ($c.Login.Auth -eq 'Entra' -or $c.Separate -or -not $c.Clsid) { Start-BastionExternal $c.Vm $b ($c.Login.Auth -eq 'Entra'); return }
             $creds = Get-Creds $c.Vm $c.Login
             if (-not $creds) { return }
@@ -755,9 +1014,8 @@ function Connect-Route($v, $login, [string]$route, [bool]$separate) {
     if (-not $addr) { Log ("{0} has no {1} address. Under Connection settings, set 'Connect through' to Automatic." -f $v.name, $(if ($route -eq 'Private') { 'private' } else { 'public' })); return }
 
     if ($login.Auth -eq 'SSH') {
-        $u = if ($login.User) { "$($login.User)@" } else { '' }
-        Start-Process powershell.exe -ArgumentList "-NoExit -Command ssh $u$addr"
-        Log "SSH window opened for $($v.name)"
+        $lg = Ensure-SshLogin $v $login $false
+        if ($lg) { Connect-Ssh $v $lg $route $addr 22 }
         return
     }
     if ($login.Auth -eq 'Entra') {
@@ -786,6 +1044,7 @@ function Get-Creds($v, $login) {
     $hint = switch ($login.Auth) {
         'Local'  { 'Enter an account that exists on the VM itself.' }
         'Domain' { 'Enter your domain account as DOMAIN\username or user@domain.' }
+        'Other'  { 'Enter an account on that computer (for a Microsoft account, use its email address).' }
         default  { 'Enter the account to sign in with.' }
     }
     $c = Show-CredPrompt $v.name $hint $login.User $false
@@ -799,6 +1058,7 @@ function Connect-External($v, $login, [string]$addr) {
     switch ($login.Auth) {
         'Local'  { if ($login.User) { $lines += "username:s:.\$($login.User)" } }
         'Domain' { if ($login.User) { $lines += "username:s:$($login.User)" } }
+        'Other'  { if ($login.User) { $lines += "username:s:$($login.User)" } }
         'Ask'    { $lines += 'prompt for credentials:i:1' }
         'Entra'  { $lines += 'enablerdsaadauth:i:1' }
     }
@@ -898,7 +1158,7 @@ function Layout-Workspace($ws) {
     $ws.Page.Text = $(if ($n -eq 1) { "$($tiles[0].Name)   " } else { "$n sessions   " })
 }
 
-function Open-Session($v, $login, [string]$addr, $creds, [string]$clsid, $bastion) {
+function Open-Session($v, $login, [string]$addr, $creds, [string]$clsid, $bastion, [int]$port) {
     $ws = Get-TargetWorkspace
     $script:Tabs.SelectedTab = $ws.Page
     $tile = New-Object System.Windows.Forms.Panel; $tile.BackColor = [System.Drawing.Color]::FromArgb(30, 30, 30)
@@ -908,17 +1168,18 @@ function Open-Session($v, $login, [string]$addr, $creds, [string]$clsid, $bastio
     $bFocus = New-Object System.Windows.Forms.Button; $bFocus.Text = 'Focus'; $bFocus.AutoSize = $true
     $bRe = New-Object System.Windows.Forms.Button; $bRe.Text = 'Reconnect'; $bRe.AutoSize = $true; $bRe.Visible = $false
     $bOther = New-Object System.Windows.Forms.Button; $bOther.Text = 'Try another way'; $bOther.AutoSize = $true; $bOther.Visible = $false
+    $bFull = New-Object System.Windows.Forms.Button; $bFull.Text = 'Full screen'; $bFull.AutoSize = $true
     $bMore = New-Object System.Windows.Forms.Button; $bMore.Text = 'More...'; $bMore.AutoSize = $true
     $bClose = New-Object System.Windows.Forms.Button; $bClose.Text = 'Disconnect'; $bClose.AutoSize = $true
     $st = New-Object System.Windows.Forms.Label; $st.AutoSize = $true; $st.Margin = New-Object System.Windows.Forms.Padding(6, 8, 3, 0); $st.Text = 'Connecting...'
-    $bar.Controls.AddRange(@($nm, $bFocus, $bRe, $bOther, $bMore, $bClose, $st))
+    $bar.Controls.AddRange(@($nm, $bFocus, $bFull, $bRe, $bOther, $bMore, $bClose, $st))
     $panel = New-Object System.Windows.Forms.Panel; $panel.Dock = 'Fill'; $panel.BackColor = [System.Drawing.Color]::Black
     $tile.Controls.Add($panel); $tile.Controls.Add($bar)
     $ws.Box.Controls.Add($tile)
 
     $s = [pscustomobject]@{ Name = $v.name; Vm = $v; Login = $login; Addr = $addr; Creds = $creds; Ws = $ws; Tile = $tile; Panel = $panel
                             Ax = $null; Status = $st; Re = $bRe; Other = $bOther; FocusBtn = $bFocus; LastState = -1; Closing = $false; ResizeAt = $null; Started = Get-Date
-                            Bastion = $bastion; Tunnel = $null; Port = 0; TunnelLog = ''; Pending = $null; WaitUntil = $null }
+                            Bastion = $bastion; Tunnel = $null; Port = $(if ($port -and $port -ne 3389) { $port } else { 0 }); TunnelLog = ''; Pending = $null; WaitUntil = $null; Thumb = $null; ThumbAt = $null; Card = $null }
     [void]$ws.Tiles.Add($s)
     [void]$script:Sessions.Add($s)
     Layout-Workspace $ws
@@ -940,6 +1201,7 @@ function Open-Session($v, $login, [string]$addr, $creds, [string]$clsid, $bastio
     $mi3.add_Click({ param($sender, $e) $x = $sender.Tag; Close-Session $x; Connect-OneVm $x.Vm $false $true })
     $bMore.Tag = $menu
     $bMore.add_Click({ param($sender, $e) $sender.Tag.Show($sender, (New-Object System.Drawing.Point(0, $sender.Height))) })
+    $bFull.Tag = $s; $bFull.add_Click({ param($sender, $e) Enter-FullScreen $sender.Tag })
     $bFocus.Tag = $s; $bRe.Tag = $s; $bOther.Tag = $s; $bClose.Tag = $s; $panel.Tag = $s
     $bFocus.add_Click({ param($sender, $e) $x = $sender.Tag; $x.Ws.Focused = $(if ($x.Ws.Focused -eq $x) { $null } else { $x }); Layout-Workspace $x.Ws })
     $bRe.add_Click({ param($sender, $e) Reconnect-Session $sender.Tag })
@@ -952,6 +1214,7 @@ function Open-Session($v, $login, [string]$addr, $creds, [string]$clsid, $bastio
         if ($bastion) { Start-BastionExternal $v $bastion $false } else { Connect-External $v $login $addr }
         return
     }
+    Sync-Overview
     if ($bastion) { Start-Tunnel $s; return }
     if (-not (Start-RdpConnect $s)) { $x = $s; Remove-Session $x 'switched to a separate window'; Connect-External $v $login $addr }
 }
@@ -995,7 +1258,7 @@ function Start-RdpConnect($s) {
         if (-not $s.Ax.SetExtended('EnableRdsAadAuth', $true)) { Log 'This PC''s Remote Desktop control does not support Entra sign-in inside the app.'; return $false }
     } elseif ($s.Creds) {
         $u = $s.Creds.User
-        if ($s.Login.Auth -eq 'Local' -and $u -notmatch '[\\@]') { $u = ".\$u" }
+        if ($s.Login.Auth -eq 'Local' -and $s.Vm.os -ne 'Linux' -and $u -notmatch '[\\@]') { $u = ".\$u" }   # Linux (xrdp) wants the plain username
         $ocx.UserName = $u
         if ($s.Creds.Password) { $pw = $s.Creds.Password; Try-Do { $adv.ClearTextPassword = $pw } }
     }
@@ -1036,6 +1299,8 @@ function Remove-Session($s, [string]$why) {
     $ws.Box.Controls.Remove($s.Tile)
     try { $s.Tile.Dispose() } catch { }
     Close-WorkspaceIfEmpty $ws
+    if ($s.Thumb) { $s.Card = $null; $s.Thumb.Dispose(); $s.Thumb = $null }
+    Sync-Overview
     Log ("Session to {0} {1}." -f $s.Name, $why)
 }
 
@@ -1053,6 +1318,7 @@ function Watch-Sessions {
         }
         if ($s.Pending) { continue }
         if (-not $s.Ax) { continue }
+        if ($s.Ax.Sink.FullScreenChanged) { $s.Ax.Sink.FullScreenChanged = $false; if (-not $s.Ax.Sink.InFullScreen) { $s.ResizeAt = (Get-Date).AddMilliseconds(300) } }
         $state = 0; try { $state = [int]$s.Ax.Ocx.Connected } catch { }
         if ($state -eq 1 -and $s.LastState -ne 1) { $s.Status.Text = 'Connected'; Log ("Connected to {0}." -f $s.Name) }
         if ($state -eq 0 -and $s.LastState -ne 0) {
@@ -1067,7 +1333,7 @@ function Watch-Sessions {
             Log ("{0}: disconnected - {1}" -f $s.Name, $desc)
         }
         $s.LastState = $state
-        if ($s.ResizeAt -and (Get-Date) -gt $s.ResizeAt) {
+        if ($s.ResizeAt -and (Get-Date) -gt $s.ResizeAt -and -not $s.Ax.Sink.InFullScreen) {
             $s.ResizeAt = $null
             if ($state -eq 1) {
                 $w = [Math]::Max(400, $s.Panel.ClientSize.Width) -band -4
@@ -1079,10 +1345,191 @@ function Watch-Sessions {
     }
 }
 
+# ---------------- Updates ----------------
+# Checks GitHub Releases (or a custom feed set as UpdateFeedUrl in prefs.json) for a newer version
+$script:UpdateWork = {
+    param($a)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $h = @{ 'User-Agent' = 'AzureVmDeck' }
+    try {
+        if ($a.Feed) {
+            $j = Invoke-RestMethod -Uri $a.Feed -Headers $h -UseBasicParsing -TimeoutSec 20
+            return @{ Version = ([string]$j.version -replace '^v', ''); Msi = [string]$j.msi; MsiName = (([string]$j.msi -split '[/?]') | Where-Object { $_ -like '*.msi' } | Select-Object -First 1); Sha = [string]$j.sha256; Notes = [string]$j.notes; Page = [string]$j.page }
+        }
+        $r = Invoke-RestMethod -Uri "https://api.github.com/repos/$($a.Repo)/releases/latest" -Headers ($h + @{ Accept = 'application/vnd.github+json' }) -UseBasicParsing -TimeoutSec 20
+        $msi = @($r.assets) | Where-Object { $_.name -like '*.msi' } | Select-Object -First 1
+        if (-not $msi) { return @{ Error = "The latest release ($($r.tag_name)) has no MSI attached yet." } }
+        $sha = ''
+        $sums = @($r.assets) | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
+        if ($sums) {
+            $t = [string](Invoke-RestMethod -Uri $sums.browser_download_url -Headers $h -UseBasicParsing -TimeoutSec 20)
+            $line = ($t -split "`n") | Where-Object { $_ -match [regex]::Escape($msi.name) } | Select-Object -First 1
+            if ($line) { $sha = ($line.Trim() -split '\s+')[0] }
+        }
+        return @{ Version = ([string]$r.tag_name -replace '^v', ''); Msi = $msi.browser_download_url; MsiName = $msi.name; Sha = $sha; Notes = [string]$r.body; Page = [string]$r.html_url }
+    } catch {
+        $m = $_.Exception.Message
+        if ($m -match '404') { $m = "The release page wasn't found. If the GitHub repository is private, other people's copies can't see it - make it public or set an update feed." }
+        return @{ Error = $m }
+    }
+}
+
+function Test-Newer([string]$a, [string]$b) { try { return ([version]$a -gt [version]$b) } catch { return $false } }
+
+function Check-Updates([bool]$manual) {
+    Start-Bg $script:UpdateWork @{ Repo = $script:UpdateRepo; Feed = [string]$script:Prefs.UpdateFeedUrl } {
+        param($r, $c)
+        if ($r.Error) { if ($c.Manual) { [System.Windows.Forms.MessageBox]::Show("Couldn't check for updates.`n`n$($r.Error)", 'Azure VM Deck') | Out-Null }; Log ("Update check: " + $r.Error); return }
+        if (Test-Newer $r.Version $script:RunVersion) {
+            $script:Update = $r
+            if (-not $c.Manual -and $script:Prefs.SkipVersion -eq $r.Version) { Log ("Version {0} is available (you chose to skip it)." -f $r.Version); return }
+            $script:UpdateBtn.Text = "Update available: $($r.Version)"; $script:UpdateBtn.Visible = $true
+            Log ("Version {0} is available - click the update button in the toolbar." -f $r.Version)
+            if ($c.Manual) { Show-UpdateDialog }
+        } else {
+            Log ("Azure VM Deck is up to date ({0})." -f $script:RunVersion)
+            if ($c.Manual) { [System.Windows.Forms.MessageBox]::Show("You have the latest version ($script:RunVersion).", 'Azure VM Deck') | Out-Null }
+        }
+    } @{ Manual = $manual }
+}
+
+function Show-UpdateDialog {
+    $u = $script:Update; if (-not $u) { return }
+    $f = New-Dialog "Update Azure VM Deck" 520 330
+    $l = New-Object System.Windows.Forms.Label; $l.SetBounds(12, 12, 496, 40); $l.Font = New-Object System.Drawing.Font($l.Font, [System.Drawing.FontStyle]::Bold)
+    $l.Text = "Version $($u.Version) is available. You have $script:RunVersion."
+    $n = New-Object System.Windows.Forms.TextBox; $n.Multiline = $true; $n.ReadOnly = $true; $n.ScrollBars = 'Vertical'; $n.SetBounds(12, 56, 496, 170)
+    $n.Text = $(if ($u.Notes) { ($u.Notes -replace "`r?`n", "`r`n") } else { '(No release notes.)' })
+    $sk = New-Object System.Windows.Forms.CheckBox; $sk.Text = 'Skip this version'; $sk.SetBounds(12, 236, 200, 22)
+    $i = New-Object System.Windows.Forms.Button; $i.Text = 'Install now'; $i.SetBounds(224, 288, 92, 30); $i.DialogResult = 'Yes'
+    $w = New-Object System.Windows.Forms.Button; $w.Text = 'View release'; $w.SetBounds(322, 288, 92, 30); $w.DialogResult = 'Retry'
+    $c = New-Object System.Windows.Forms.Button; $c.Text = 'Later'; $c.SetBounds(420, 288, 88, 30); $c.DialogResult = 'Cancel'
+    $f.Controls.AddRange(@($l, $n, $sk, $i, $w, $c)); $f.AcceptButton = $i; $f.CancelButton = $c
+    $res = $f.ShowDialog($script:Form)
+    if ($sk.Checked) { $script:Prefs.SkipVersion = $u.Version; Save-Prefs; $script:UpdateBtn.Visible = $false }
+    if ($res -eq 'Retry' -and $u.Page) { Start-Process $u.Page }
+    if ($res -eq 'Yes') { Install-Update }
+}
+
+function Install-Update {
+    $u = $script:Update
+    if (@($script:Sessions).Count -gt 0 -and [System.Windows.Forms.MessageBox]::Show("Azure VM Deck will close to install the update, which ends your open sessions. Continue?", 'Azure VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
+    $script:UpdateBtn.Enabled = $false; $script:UpdateBtn.Text = 'Downloading update...'
+    Log ("Downloading {0}..." -f $u.MsiName)
+    Start-Bg {
+        param($a)
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        try {
+            $out = Join-Path $env:TEMP $a.Name
+            Invoke-WebRequest -Uri $a.Url -OutFile $out -Headers @{ 'User-Agent' = 'AzureVmDeck' } -UseBasicParsing -TimeoutSec 300
+            $hash = (Get-FileHash $out -Algorithm SHA256).Hash
+            if ($a.Sha -and $hash -ne $a.Sha.ToUpper()) { Remove-Item $out -ErrorAction SilentlyContinue; return @{ Error = 'The download is corrupted (checksum mismatch). Try again later.' } }
+            return @{ Path = $out; Verified = [bool]$a.Sha }
+        } catch { return @{ Error = $_.Exception.Message } }
+    } @{ Url = $u.Msi; Name = $(if ($u.MsiName) { $u.MsiName } else { "AzureVmDeck-$($u.Version).msi" }); Sha = $u.Sha } {
+        param($r, $c)
+        if ($r.Error) {
+            $script:UpdateBtn.Enabled = $true; $script:UpdateBtn.Text = "Update available: $($script:Update.Version)"
+            Log ("Update download failed: " + $r.Error); [System.Windows.Forms.MessageBox]::Show("The update couldn't be downloaded.`n`n$($r.Error)", 'Azure VM Deck') | Out-Null; return
+        }
+        Log ("Downloaded {0}{1}. Installing..." -f $r.Path, $(if ($r.Verified) { ' (checksum verified)' } else { '' }))
+        $cmd = @"
+try { Start-Process msiexec.exe -ArgumentList '/i "$($r.Path)" /passive /norestart' -Verb RunAs -Wait } catch { }
+`$p = Join-Path `$env:ProgramFiles 'Azure VM Deck\AzureVmDeck.ps1'
+if (Test-Path `$p) { Start-Process powershell.exe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + `$p + '"') }
+"@
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+        Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc"
+        $script:Form.Close()
+    } $null
+}
+
+function Show-About {
+    $f = New-Dialog 'About Azure VM Deck' 440 190
+    $l = New-Object System.Windows.Forms.Label; $l.SetBounds(12, 12, 416, 90)
+    $src = if ($script:Prefs.UpdateFeedUrl) { $script:Prefs.UpdateFeedUrl } else { "github.com/$($script:UpdateRepo) (releases)" }
+    $l.Text = "Azure VM Deck $script:RunVersion`n`nList, start, stop and connect to Azure VMs.`nUpdates from: $src"
+    $chk = New-Object System.Windows.Forms.Button; $chk.Text = 'Check for updates'; $chk.SetBounds(12, 146, 140, 30)
+    $gh = New-Object System.Windows.Forms.Button; $gh.Text = 'Open GitHub'; $gh.SetBounds(158, 146, 110, 30)
+    $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Close'; $ok.SetBounds(343, 146, 85, 30); $ok.DialogResult = 'Cancel'
+    $chk.add_Click({ $f.Close(); Check-Updates $true })
+    $gh.add_Click({ Start-Process "https://github.com/$($script:UpdateRepo)" })
+    $f.Controls.AddRange(@($l, $chk, $gh, $ok)); $f.CancelButton = $ok
+    [void]$f.ShowDialog($script:Form)
+}
+
+# ---------------- Full screen ----------------
+function Enter-FullScreen($s) {
+    if ($s.LastState -ne 1) { Log ("{0} isn't connected yet." -f $s.Name); return }
+    $ocx = $s.Ax.Ocx
+    $scr = [System.Windows.Forms.Screen]::FromControl($s.Panel).Bounds
+    Try-Do { $ocx.FullScreenTitle = "$($s.Name) - Azure VM Deck" }
+    try { $ocx.FullScreen = $true } catch { Log ("Full screen isn't available: " + $_.Exception.Message); return }
+    $w = $scr.Width -band -4; $h = $scr.Height -band -4
+    try { $ocx.UpdateSessionDisplaySettings([uint32]$w, [uint32]$h, [uint32]$w, [uint32]$h, [uint32]0, [uint32]$script:ScalePct, [uint32]100) } catch { }
+    Log ("{0} is full screen. Use the bar at the top of the screen, or press Ctrl+Alt+Break, to come back." -f $s.Name)
+}
+
+# ---------------- Overview (thumbnails of every open session) ----------------
+function Sync-Overview {
+    $script:OverviewFlow.SuspendLayout()
+    foreach ($c in @($script:OverviewFlow.Controls)) { $script:OverviewFlow.Controls.Remove($c); $c.Dispose() }
+    foreach ($s in @($script:Sessions)) {
+        $card = New-Object System.Windows.Forms.Panel; $card.Size = New-Object System.Drawing.Size(340, 236); $card.Margin = New-Object System.Windows.Forms.Padding(8)
+        $card.BackColor = [System.Drawing.Color]::FromArgb(45, 45, 48); $card.Cursor = 'Hand'
+        $pic = New-Object System.Windows.Forms.PictureBox; $pic.SetBounds(6, 6, 328, 190); $pic.SizeMode = 'Zoom'; $pic.BackColor = [System.Drawing.Color]::Black
+        if ($s.Thumb) { $pic.Image = $s.Thumb }
+        $cap = New-Object System.Windows.Forms.Label; $cap.SetBounds(6, 200, 328, 32); $cap.ForeColor = [System.Drawing.Color]::White; $cap.Text = $s.Name
+        $card.Controls.AddRange(@($pic, $cap))
+        foreach ($ctl in @($card, $pic, $cap)) { $ctl.Tag = $s; $ctl.add_Click({ param($sender, $e) $x = $sender.Tag; $script:Tabs.SelectedTab = $x.Ws.Page; if ($x.Ws.Tiles.Count -gt 1) { $x.Ws.Focused = $x; Layout-Workspace $x.Ws } }) }
+        $s.Card = @{ Pic = $pic; Cap = $cap }
+        $script:OverviewFlow.Controls.Add($card)
+    }
+    if (@($script:Sessions).Count -eq 0) {
+        $e = New-Object System.Windows.Forms.Label; $e.AutoSize = $true; $e.ForeColor = [System.Drawing.Color]::Silver; $e.Margin = New-Object System.Windows.Forms.Padding(16)
+        $e.Text = 'No open sessions. Connect to a VM and its live thumbnail appears here.'; $script:OverviewFlow.Controls.Add($e)
+    }
+    $script:OverviewFlow.ResumeLayout()
+    $script:OverviewPage.Text = $(if (@($script:Sessions).Count) { "Overview ($(@($script:Sessions).Count))" } else { 'Overview' })
+}
+
+function Set-Thumb($s, $bmp) {
+    $old = $s.Thumb; $s.Thumb = $bmp; $s.ThumbAt = Get-Date
+    if ($s.Card) { $s.Card.Pic.Image = $bmp }
+    if ($old) { $old.Dispose() }
+}
+
+function Update-Thumbnails {
+    $overviewOpen = ($script:Tabs.SelectedTab -eq $script:OverviewPage)
+    foreach ($s in @($script:Sessions)) {
+        if (-not $s.Ax -or $s.LastState -ne 1) { if ($s.Card) { $s.Card.Cap.Text = "$($s.Name) - $($s.Status.Text)" }; continue }
+        $shown = ($script:Tabs.SelectedTab -eq $s.Ws.Page) -and $s.Tile.Visible -and $script:Form.WindowState -ne 'Minimized'
+        $big = $null
+        try {
+            if ($shown) {
+                $r = $s.Panel.RectangleToScreen($s.Panel.ClientRectangle)
+                if ($r.Width -gt 16 -and $r.Height -gt 16) {
+                    $big = New-Object System.Drawing.Bitmap($r.Width, $r.Height)
+                    $g = [System.Drawing.Graphics]::FromImage($big); $g.CopyFromScreen($r.Location, [System.Drawing.Point]::Empty, $r.Size); $g.Dispose()
+                }
+            } elseif ($overviewOpen) {
+                $big = [DeckNative]::CaptureWindow($s.Ax.Handle, $s.Panel.ClientSize.Width, $s.Panel.ClientSize.Height)
+                if ($big -and [DeckNative]::IsBlank($big)) { $big.Dispose(); $big = $null }
+            }
+            if ($big) { Set-Thumb $s ([DeckNative]::Thumbnail($big, 640)); $big.Dispose() }
+        } catch { if ($big) { $big.Dispose() } }
+        if ($s.Card) {
+            $age = if ($s.ThumbAt) { [int]((Get-Date) - $s.ThumbAt).TotalSeconds } else { -1 }
+            $s.Card.Cap.Text = $(if ($age -lt 0) { "$($s.Name) - no preview yet (open its tab once)" } elseif ($age -gt 6) { "$($s.Name) - preview from ${age}s ago" } else { "$($s.Name) - live" })
+        }
+    }
+}
+
 # ---------------- UI ----------------
 Load-Settings
 Load-Favs
 Load-Prefs
+Load-Computers
 $script:Form = New-Object System.Windows.Forms.Form
 $script:Form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
 $script:Form.AutoScaleMode = 'Dpi'
@@ -1101,6 +1548,10 @@ $script:RefreshBtn = New-Btn 'Refresh' 80 { Refresh-Vms }
 [void](New-Btn 'Stop (deallocate)' 120 { Invoke-VmAction 'deallocate' 'Stop' })
 [void](New-Btn 'Restart' 70 { Invoke-VmAction 'restart' 'Restart' })
 [void](New-Btn 'Connection settings...' 120 { Show-LoginSettings })
+[void](New-Btn 'Add computer...' 110 { Edit-Computer $null })
+$script:UpdateBtn = New-Btn 'Update available' 130 { Show-UpdateDialog }
+$script:UpdateBtn.BackColor = [System.Drawing.Color]::Gold; $script:UpdateBtn.Visible = $false
+[void](New-Btn 'About' 60 { Show-About })
 [void](New-Btn 'Favorite' 80 { foreach ($v in @(Get-SelectedVms)) { Toggle-Fav $v.id.ToLower() }; Fill-Grid })
 $sl = New-Object System.Windows.Forms.Label; $sl.Text = 'Search:'; $sl.AutoSize = $true; $sl.Margin = New-Object System.Windows.Forms.Padding(16, 9, 2, 0); $tool.Controls.Add($sl)
 $script:SearchBox = New-Object System.Windows.Forms.TextBox; $script:SearchBox.Width = 170; $script:SearchBox.Margin = New-Object System.Windows.Forms.Padding(2, 6, 6, 0); $tool.Controls.Add($script:SearchBox)
@@ -1120,6 +1571,9 @@ $script:Tabs.add_MouseUp({ param($sender, $e)
 })
 $vmPage = New-Object System.Windows.Forms.TabPage; $vmPage.Text = 'VMs'
 $logPage = New-Object System.Windows.Forms.TabPage; $logPage.Text = 'Activity'
+$script:OverviewPage = New-Object System.Windows.Forms.TabPage; $script:OverviewPage.Text = 'Overview'
+$script:OverviewFlow = New-Object System.Windows.Forms.FlowLayoutPanel; $script:OverviewFlow.Dock = 'Fill'; $script:OverviewFlow.AutoScroll = $true; $script:OverviewFlow.BackColor = [System.Drawing.Color]::FromArgb(30, 30, 30)
+$script:OverviewPage.Controls.Add($script:OverviewFlow)
 
 $script:Grid = New-Object System.Windows.Forms.DataGridView
 $g = $script:Grid
@@ -1141,6 +1595,7 @@ $menu = New-Object System.Windows.Forms.ContextMenuStrip
 [void]$menu.Items.Add('Stop (deallocate)', $null, { Invoke-VmAction 'deallocate' 'Stop' })
 [void]$menu.Items.Add('Restart', $null, { Invoke-VmAction 'restart' 'Restart' })
 [void]$menu.Items.Add('Connection settings...', $null, { Show-LoginSettings })
+[void]$menu.Items.Add('Remove computer', $null, { Remove-Computers })
 [void]$menu.Items.Add('Add / remove favorite', $null, { foreach ($v in @(Get-SelectedVms)) { Toggle-Fav $v.id.ToLower() }; Fill-Grid })
 $g.ContextMenuStrip = $menu
 $g.add_CellMouseDown({ param($sender, $e)
@@ -1152,7 +1607,7 @@ $script:LogBox = New-Object System.Windows.Forms.TextBox
 $script:LogBox.Multiline = $true; $script:LogBox.ReadOnly = $true; $script:LogBox.ScrollBars = 'Vertical'; $script:LogBox.Dock = 'Fill'
 $script:LogBox.Font = New-Object System.Drawing.Font('Consolas', 9)
 $logPage.Controls.Add($script:LogBox)
-$script:Tabs.TabPages.AddRange(@($vmPage, $logPage))
+$script:Tabs.TabPages.AddRange(@($vmPage, $script:OverviewPage, $logPage))
 
 $statusStrip = New-Object System.Windows.Forms.StatusStrip
 $script:StatusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel; $script:StatusLabel.Spring = $true; $script:StatusLabel.TextAlign = 'MiddleLeft'
@@ -1184,11 +1639,15 @@ $pump.add_Tick({
     }
     if ($script:LoginProc -and $script:LoginProc.HasExited) { $script:LoginProc = $null; Refresh-Vms }
 })
+$thumbs = New-Object System.Windows.Forms.Timer; $thumbs.Interval = 2000
+$thumbs.add_Tick({ Update-Thumbnails })
 $auto = New-Object System.Windows.Forms.Timer; $auto.Interval = 15000
 $auto.add_Tick({ if ((Get-Date) -lt $script:FastUntil -and -not $script:Loading) { Refresh-Vms } })
 
 $script:Form.add_Shown({
-    $pump.Start(); $auto.Start()
+    $pump.Start(); $auto.Start(); $thumbs.Start()
+    Sync-Overview
+    Check-Updates $false
     if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
         $a = [System.Windows.Forms.MessageBox]::Show("The Azure CLI isn't installed. Install it now? (Windows asks for admin rights.)`n`nReopen Azure VM Deck when it finishes.", 'Azure VM Deck', 'YesNo', 'Question')
         if ($a -eq 'Yes') { Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -Command winget install --exact --id Microsoft.AzureCLI --accept-source-agreements --accept-package-agreements; Read-Host Done - press Enter' }
@@ -1199,7 +1658,7 @@ $script:Form.add_Shown({
 })
 $script:Form.add_FormClosing({
     foreach ($s in @($script:Sessions)) { $s.Closing = $true; try { if ($s.Ax.Ocx.Connected -ne 0) { $s.Ax.Ocx.Disconnect() } } catch { }; Stop-Tunnel $s }
-    $pump.Stop(); $auto.Stop()
+    $pump.Stop(); $auto.Stop(); $thumbs.Stop()
 })
 
 [System.Windows.Forms.Application]::Run($script:Form)

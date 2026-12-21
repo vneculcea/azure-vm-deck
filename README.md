@@ -11,7 +11,11 @@ Each person signs in with their own Azure account, so they see the VMs they have
 - **Finds the way in for you.** When you connect, the app tests Azure Bastion, the public IP and the private IP. If more than one works, it asks which to use, with a *Remember my choice* option.
 - **Azure Bastion.** Reaches VMs without a public IP through a Bastion in the VM's network or a peered network (Standard SKU or higher, with native client support turned on). Local and domain sign-ins open in a tab. Entra ID sign-in over Bastion opens in a separate window, because Microsoft requires that.
 - **Remote Desktop in tabs.** Sessions open inside the app at full resolution, using Windows' built-in Remote Desktop control. Tick *Open side by side* to put up to 8 sessions in one tab, and use *Focus* to enlarge one. Right-click a session tab to merge tabs together or split them apart, without reconnecting.
+- **Full screen and Overview.** *Full screen* puts a session on the whole monitor, and Ctrl+Alt+Break or the bar at the top brings it back. The *Overview* tab shows a thumbnail of every open session; click one to jump to it.
+- **Update notice.** At startup, and from *About → Check for updates*, the app looks for a newer release. *Install now* downloads the MSI, checks it against the release's checksum, installs it and reopens the app. To use a different source, set `UpdateFeedUrl` in `prefs.json` to a JSON file with `version`, `msi`, `sha256` and optional `notes` and `page` fields.
 - **Clipboard.** Copy and paste between your PC and the VM. *More... → Type clipboard* types the clipboard text as keystrokes, for sign-in screens and other places that block pasting.
+- **Other computers.** Add machines outside Azure by hand: Remote Desktop (opens in a tab), SSH, or VNC for Mac Screen Sharing (opens in RealVNC Viewer, which the app offers to install). For a computer at home, use Tailscale and its 100.x.x.x address.
+- **Linux VMs.** SSH with a password, an SSH key file or Entra ID, directly or through Azure Bastion. The app asks for the username and method the first time and can remember them. Linux VMs running xrdp can use Remote Desktop in a tab.
 - **Sign-in method for each VM.** Local account, Microsoft Entra ID, domain account, ask every time, or SSH for Linux VMs.
 - **Favorites and search.** Star the VMs you use most and filter the list.
 - **Saved passwords (optional).** Encrypted with Windows DPAPI, so only the same Windows user on the same PC can read them.
@@ -41,6 +45,7 @@ Everything is per user, in `%LOCALAPPDATA%\AzureVmDeck`:
 |---|---|
 | `settings.json` | The sign-in method chosen for each VM |
 | `favorites.json` | Favorite VMs |
+| `computers.json` | Other computers you've added (no passwords) |
 | `prefs.json` | App preferences, such as dismissed notices |
 | `tunnel-*.log`, `bastion-rdp-*.log` | Azure Bastion connection logs |
 | `credentials.json` | Saved passwords, encrypted with DPAPI (only if you tick *Remember password*) |
