@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Azure VM Deck" Language="1033" Version="1.1.0" Manufacturer="Collective Insights"
+           UpgradeCode="6F1C4E2A-9B7D-4C1E-8A53-2D7E5B9C0A41">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Description="Azure VM Deck - list, start, stop and connect to Azure VMs" Manufacturer="Collective Insights" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Azure VM Deck is already installed." />
+    <Media Id="1" Cabinet="deck.cab" EmbedCab="yes" />
+    <Icon Id="AppIcon.ico" SourceFile="installer/AzureVmDeck.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Azure VM Deck">
+          <Component Id="IconFile" Guid="5E7A9C13-4B2D-4F86-A1E0-3C8B6D2F9A74" Win64="yes">
+            <File Id="IcoFile" Name="AzureVmDeck.ico" Source="installer/AzureVmDeck.ico" KeyPath="yes" />
+          </Component>
+          <Component Id="Script" Guid="8D2F4A61-1C9E-4B37-A5D8-6E0B7C4F2A93" Win64="yes">
+            <File Id="Ps1File" Name="AzureVmDeck.ps1" Source="src/AzureVmDeck.ps1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="DesktopFolder" />
+    </Directory>
+    <DirectoryRef Id="ProgramMenuFolder">
+      <Component Id="StartShortcut" Guid="A1C7E3F5-2B4D-4F68-9E0A-7C3B5D1F8E26" Win64="yes">
+        <Shortcut Id="StartMenuSc" Name="Azure VM Deck" Target="[System64Folder]WindowsPowerShell\v1.0\powershell.exe" Arguments="-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File &quot;[INSTALLDIR]AzureVmDeck.ps1&quot;" WorkingDirectory="INSTALLDIR" Icon="AppIcon.ico" />
+        <RegistryValue Root="HKLM" Key="Software\AzureVmDeck" Name="StartShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="DeskShortcut" Guid="C4E9A2B6-5D1F-4A73-8B0E-9F2C6D4A1E58" Win64="yes">
+        <Shortcut Id="DesktopSc" Name="Azure VM Deck" Target="[System64Folder]WindowsPowerShell\v1.0\powershell.exe" Arguments="-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File &quot;[INSTALLDIR]AzureVmDeck.ps1&quot;" WorkingDirectory="INSTALLDIR" Icon="AppIcon.ico" />
+        <RegistryValue Root="HKLM" Key="Software\AzureVmDeck" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <Feature Id="Main" Title="Azure VM Deck" Level="1">
+      <ComponentRef Id="IconFile" />
+      <ComponentRef Id="Script" />
+      <ComponentRef Id="StartShortcut" />
+      <ComponentRef Id="DeskShortcut" />
+    </Feature>
+  </Product>
+</Wix>

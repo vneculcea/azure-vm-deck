@@ -1,0 +1,55 @@
+name: Build MSI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install wixl (msitools)
+        run: sudo apt-get update && sudo apt-get install -y wixl msitools
+
+      - name: Work out the version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            v="${GITHUB_REF#refs/tags/v}"
+          else
+            v="$(grep -oP 'Version="\K[0-9.]+' installer/AzureVmDeck.wxs | head -1)"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Stamp the version
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          sed -i -E "s/(<Product [^>]*Version=\")[0-9.]+/\1$v/" installer/AzureVmDeck.wxs
+          sed -i -E "s/^\\\$script:Version = '[0-9.]+'/\$script:Version = '$v'/" src/AzureVmDeck.ps1
+
+      - name: Build the MSI
+        run: |
+          mkdir -p dist
+          wixl -a x64 -o "dist/AzureVmDeck-${{ steps.ver.outputs.version }}.msi" installer/AzureVmDeck.wxs
+          msiinfo export "dist/AzureVmDeck-${{ steps.ver.outputs.version }}.msi" Property | grep ProductVersion
+          (cd dist && sha256sum *.msi > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AzureVmDeck-${{ steps.ver.outputs.version }}
+          path: dist/*
+
+      - name: Publish a release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
