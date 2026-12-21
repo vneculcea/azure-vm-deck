@@ -7,8 +7,11 @@ Each person signs in with their own Azure account, so they see the VMs they have
 ## Features
 
 - **All your VMs in one list.** Every subscription and directory your Azure account can access, and several accounts signed in at once if you need them.
-- **Power controls.** Start, Stop (deallocate, which ends compute billing) and Restart, for one VM or several selected VMs.
-- **Remote Desktop in tabs.** Sessions open inside the app at full resolution, using Windows' built-in Remote Desktop control. You can also open any session in a separate window.
+- **Power controls.** Start, Stop (deallocate, which ends compute billing) and Restart, for one VM or several selected VMs. Connecting to a stopped VM offers to start it, then connects automatically once it's ready.
+- **Finds the way in for you.** When you connect, the app tests Azure Bastion, the public IP and the private IP. If more than one works, it asks which to use, with a *Remember my choice* option.
+- **Azure Bastion.** Reaches VMs without a public IP through a Bastion in the VM's network or a peered network (Standard SKU or higher, with native client support turned on). Local and domain sign-ins open in a tab. Entra ID sign-in over Bastion opens in a separate window, because Microsoft requires that.
+- **Remote Desktop in tabs.** Sessions open inside the app at full resolution, using Windows' built-in Remote Desktop control. Tick *Open side by side* to put up to 8 sessions in one tab, and use *Focus* to enlarge one. Right-click a session tab to merge tabs together or split them apart, without reconnecting.
+- **Clipboard.** Copy and paste between your PC and the VM. *More... → Type clipboard* types the clipboard text as keystrokes, for sign-in screens and other places that block pasting.
 - **Sign-in method for each VM.** Local account, Microsoft Entra ID, domain account, ask every time, or SSH for Linux VMs.
 - **Favorites and search.** Star the VMs you use most and filter the list.
 - **Saved passwords (optional).** Encrypted with Windows DPAPI, so only the same Windows user on the same PC can read them.
@@ -38,6 +41,8 @@ Everything is per user, in `%LOCALAPPDATA%\AzureVmDeck`:
 |---|---|
 | `settings.json` | The sign-in method chosen for each VM |
 | `favorites.json` | Favorite VMs |
+| `prefs.json` | App preferences, such as dismissed notices |
+| `tunnel-*.log`, `bastion-rdp-*.log` | Azure Bastion connection logs |
 | `credentials.json` | Saved passwords, encrypted with DPAPI (only if you tick *Remember password*) |
 | `error.log` | Errors, if any |
 
