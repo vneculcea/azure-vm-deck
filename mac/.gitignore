@@ -1,0 +1,5 @@
+.build/
+.engine/
+vendor/
+dist/
+.DS_Store

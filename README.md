@@ -2,6 +2,8 @@
 
 A Windows desktop app that lists the Azure virtual machines you can access, lets you start, stop (deallocate) and restart them, and opens Remote Desktop sessions in tabs inside the app.
 
+> **On a Mac?** [VM Deck for Mac](mac/README.md) does the same for Azure VMs, and also creates and runs Windows 11 and Linux VMs on the Mac itself. The rest of this page is about the Windows app.
+
 Each person signs in with their own Azure account, so they see the VMs they have access to, as in the Azure portal.
 
 ## Features
@@ -65,6 +67,8 @@ git tag v1.2.0
 git push origin v1.2.0
 ```
 
+Mac releases use tags such as `mac-v2.0.0` and must not be marked as the latest release: the Windows app looks for its MSI in the latest one. The Mac app is built by hand; see [`mac/README.md`](mac/README.md).
+
 To build it yourself on Linux:
 
 ```bash
@@ -78,4 +82,5 @@ wixl -a x64 -o AzureVmDeck.msi installer/AzureVmDeck.wxs
 src/AzureVmDeck.ps1          The app (PowerShell + WinForms; runs az in the background)
 installer/AzureVmDeck.wxs    MSI definition (per-machine, x64, Start menu + desktop shortcuts)
 installer/AzureVmDeck.ico    App icon
+mac/                         VM Deck for Mac (Swift, FreeRDP and QEMU), with its own README and build scripts
 ```
