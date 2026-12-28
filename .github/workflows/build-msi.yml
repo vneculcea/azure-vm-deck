@@ -32,34 +32,24 @@ jobs:
       - name: Stamp the version
         run: |
           v="${{ steps.ver.outputs.version }}"
-          sed -i -E "s/(<Product [^>]*Version=\")[0-9.]+/\1$v/" installer/AzureVmDeck.wxs installer/AzureVmDeckUser.wxs
+          sed -i -E "s/(<Product [^>]*Version=\")[0-9.]+/\1$v/" installer/AzureVmDeck.wxs
           sed -i -E "s/^\\\$script:Version = '[0-9.]+'/\$script:Version = '$v'/" src/AzureVmDeck.ps1
 
       - name: Build the MSI
         run: |
           mkdir -p dist
-          wixl -a x64 -o "dist/AzureVmDeck-${{ steps.ver.outputs.version }}.msi" installer/AzureVmDeck.wxs
-          wixl -a x64 -o "dist/AzureVmDeckUser-${{ steps.ver.outputs.version }}.msi" installer/AzureVmDeckUser.wxs
-          for m in dist/*.msi; do msiinfo export "$m" Property | grep -E "ProductVersion|ALLUSERS"; done
+          wixl -a x64 -o "dist/VMDeck-${{ steps.ver.outputs.version }}.msi" installer/AzureVmDeck.wxs
+          msiinfo export "dist/VMDeck-${{ steps.ver.outputs.version }}.msi" Property | grep ProductVersion
           (cd dist && sha256sum *.msi > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: AzureVmDeck-${{ steps.ver.outputs.version }}
+          name: VMDeck-${{ steps.ver.outputs.version }}
           path: dist/*
 
       - name: Publish a release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/AzureVmDeck-*.msi
-            dist/SHA256SUMS.txt
+          files: dist/*
           generate_release_notes: true
-
-      # Added last on purpose: versions up to 1.5.0 update themselves with the first MSI of a release
-      - name: Add the installer for one user (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/AzureVmDeckUser-*.msi
