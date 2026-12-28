@@ -94,7 +94,7 @@ actor Gate {
 enum Az {
     static let gate = Gate(6)
     static var path: String? = {
-        if let p = ProcessInfo.processInfo.environment["AZVMDECK_AZ"] { return p }
+        if let p = ProcessInfo.processInfo.environment["VMDECK_AZ"] { return p }
         return ["/opt/homebrew/bin/az", "/usr/local/bin/az", NSHomeDirectory() + "/.local/bin/az", "/usr/bin/az"].first { FileManager.default.isExecutableFile(atPath: $0) }
     }()
     static var env: [String: String] = {
@@ -228,7 +228,7 @@ enum Net {
 
 enum Store {
     static let dir: URL = {
-        let u = ProcessInfo.processInfo.environment["AZVMDECK_DATA"].map { URL(fileURLWithPath: $0) }
+        let u = ProcessInfo.processInfo.environment["VMDECK_DATA"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AzureVmDeck")
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return u
@@ -246,7 +246,7 @@ enum Store {
 /// Saved passwords live in the user's login keychain.
 enum Keychain {
     // Kept from the old name, so passwords saved before the rename still work
-    static let service = ProcessInfo.processInfo.environment["AZVMDECK_DATA"] == nil ? "Azure VM Deck" : "Azure VM Deck (test)"
+    static let service = ProcessInfo.processInfo.environment["VMDECK_DATA"] == nil ? "Azure VM Deck" : "Azure VM Deck (test)"
     private static func q(_ key: String) -> [CFString: Any] { [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: key] }
     static func get(_ key: String) -> (user: String, password: String)? {
         var r: CFTypeRef?

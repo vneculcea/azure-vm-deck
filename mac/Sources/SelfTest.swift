@@ -5,7 +5,7 @@ import SwiftUI
 /// Drives the real app against a fake az and a local RDP server. Compiled only with TESTING=1.
 @MainActor enum SelfTest {
     static var fails = 0
-    static let out = ProcessInfo.processInfo.environment["AZVMDECK_SHOTS"] ?? NSTemporaryDirectory()
+    static let out = ProcessInfo.processInfo.environment["VMDECK_SHOTS"] ?? NSTemporaryDirectory()
     static func check(_ n: String, _ ok: Bool, _ extra: String = "") { print(ok ? "PASS" : "FAIL", n, extra); if !ok { fails += 1 }; fflush(stdout) }
     static func wait(_ s: Double, _ c: @escaping () -> Bool) async -> Bool {
         let end = Date().addingTimeInterval(s)
@@ -69,7 +69,7 @@ import SwiftUI
         let dir = app.locals[0].dir; app.deleteLocal([app.localVMs[0]]); check("delete moves it to the Trash", app.locals.isEmpty && !FileManager.default.fileExists(atPath: dir.path) && app.sessions.isEmpty)
     }
     static func steps(_ app: AppModel) async {
-        if ProcessInfo.processInfo.environment["AZVMDECK_LOCALTEST"] != nil { await localSteps(app); return }
+        if ProcessInfo.processInfo.environment["VMDECK_LOCALTEST"] != nil { await localSteps(app); return }
         _ = await wait(10) { !app.loading && !app.vms.isEmpty }
         check("list loads 3 VMs", app.vms.count == 3)
         check("failed subscription reported", app.activity.contains { $0.contains("Broken Sub") && $0.contains("AADSTS50076") })
