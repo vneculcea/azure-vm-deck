@@ -1,6 +1,6 @@
 # VM Deck
 
-The Mac app for all your VMs: Azure VMs, other computers, and VMs that run on this Mac. List, start, stop, restart and connect, with sessions in tabs, side by side, in an overview, in their own window or full screen. It's the Mac counterpart of [Azure VM Deck for Windows](../README.md).
+The Mac app for all your VMs: Azure VMs, other computers, and VMs that run on this Mac. List, start, stop, restart and connect, with sessions in tabs, side by side, in an overview, in their own window or full screen. It's the Mac counterpart of [VM Deck for Windows](../README.md).
 
 Needs an Apple silicon Mac with macOS 15 or later. Azure VMs also need the Azure CLI (`brew install azure-cli`); VMs on this Mac need nothing else.
 
