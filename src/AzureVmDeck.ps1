@@ -2,14 +2,14 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
-$script:Version = '1.5.0'
+$script:Version = '2.0.0'
 trap {
     try { Add-Content -Path (Join-Path $env:LOCALAPPDATA 'AzureVmDeck\error.log') -Value ("{0}  {1}" -f (Get-Date), $_) } catch { }
     [System.Windows.Forms.MessageBox]::Show("Azure VM Deck hit an error:`n`n$_", 'Azure VM Deck', 'OK', 'Error') | Out-Null
     continue
 }
 
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @"
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Core, Microsoft.CSharp -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -71,6 +71,31 @@ public interface IMsRdpExtendedSettings {
     [return: MarshalAs(UnmanagedType.Struct)] object get_Property([MarshalAs(UnmanagedType.BStr)] string name);
 }
 
+// Writes a folder to an ISO file with Windows' own disc-image component
+public static class DeckIso {
+    public static void Create(string folder, string isoPath, string label) {
+        dynamic image = Activator.CreateInstance(Type.GetTypeFromProgID("IMAPI2FS.MsftFileSystemImage"));
+        image.FileSystemsToCreate = 3;
+        image.VolumeName = label;
+        image.Root.AddTree(folder, false);
+        dynamic result = image.CreateResultImage();
+        System.Runtime.InteropServices.ComTypes.IStream s = (System.Runtime.InteropServices.ComTypes.IStream)result.ImageStream;
+        long left = (long)result.BlockSize * (long)result.TotalBlocks;
+        byte[] buf = new byte[65536];
+        IntPtr n = Marshal.AllocHGlobal(4);
+        try {
+            using (System.IO.FileStream f = System.IO.File.Create(isoPath)) {
+                while (left > 0) {
+                    s.Read(buf, (int)Math.Min(buf.Length, left), n);
+                    int got = Marshal.ReadInt32(n);
+                    if (got <= 0) throw new System.IO.EndOfStreamException("The disc image ended early.");
+                    f.Write(buf, 0, got); left -= got;
+                }
+            }
+        } finally { Marshal.FreeHGlobal(n); Marshal.ReleaseComObject(s); }
+    }
+}
+
 public class DeckRdpHost : AxHost {
     public DeckRdpSink Sink = new DeckRdpSink();
     public string SinkError;
@@ -111,7 +136,19 @@ $script:Update = $null
 $script:Others = [ordered]@{}
 $script:CompPath = Join-Path $script:AppDir 'computers.json'
 $script:Computers = New-Object System.Collections.ArrayList
+$script:VmsPath = Join-Path $script:AppDir 'vms.json'
+$script:LocalList = New-Object System.Collections.ArrayList
+$script:Locals = [ordered]@{}
+$script:LocalState = @{}
+$script:LocalPolling = $false
+$script:LocalNext = [datetime]::MinValue
+$script:LocalErr = ''
+$script:LocalLoadErr = ''
+$script:HvSetup = $null
+$script:PendingState = @{}
+$script:NoQuitPrompt = $false
 $script:UpdateRepo = 'vneculcea/azure-vm-deck'
+$script:PerUser = [bool]($PSCommandPath -and $PSCommandPath.StartsWith((Join-Path $env:LOCALAPPDATA 'Programs\'), [StringComparison]::OrdinalIgnoreCase))
 $script:RunVersion = if ($env:AZVMDECK_FAKE_VERSION) { $env:AZVMDECK_FAKE_VERSION } else { $script:Version }
 $script:PrefPath = Join-Path $script:AppDir 'prefs.json'
 $script:Prefs = @{ HideBastionWindowNotice = $false; UpdateFeedUrl = ''; SkipVersion = '' }
@@ -141,7 +178,7 @@ function Log([string]$m) {
 function Start-Bg([scriptblock]$Work, $Arg, [scriptblock]$Done, $Ctx) {
     $ps = [powershell]::Create()
     $ps.RunspacePool = $script:Pool
-    [void]$ps.AddScript($Work.ToString()).AddArgument($Arg)
+    [void]$ps.AddScript($Work.ToString(), $true).AddArgument($Arg)
     $h = $ps.BeginInvoke()
     [void]$script:Jobs.Add([pscustomobject]@{ PS = $ps; H = $h; Done = $Done; Ctx = $Ctx })
 }
@@ -191,6 +228,7 @@ function Save-Prefs { $script:Prefs | ConvertTo-Json | Set-Content -Path $script
 function Get-Entry($key) {
     if (-not $key) { return $null }
     if ($script:Vms.Contains($key)) { return $script:Vms[$key] }
+    if ($script:Locals.Contains($key)) { return $script:Locals[$key] }
     if ($script:Others.Contains($key)) { return $script:Others[$key] }
     return $null
 }
@@ -321,6 +359,409 @@ function Connect-Other($v, [bool]$separate) {
     }
 }
 
+# ---------------- VMs on this PC (Hyper-V) ----------------
+# VM Deck only lists and changes the VMs it created. They are kept in vms.json by their Hyper-V id.
+function Load-Locals {
+    $script:LocalList = New-Object System.Collections.ArrayList
+    if (Test-Path $script:VmsPath) {
+        try {
+            foreach ($o in @((Get-Content -Raw $script:VmsPath | ConvertFrom-Json) | ForEach-Object { $_ })) {
+                [void]$script:LocalList.Add([pscustomobject]@{ id = [string]$o.id; name = [string]$o.name; windows = [bool]$o.windows; iso = [string]$o.iso
+                                                               cpu = [int]$o.cpu; memoryGB = [int]$o.memoryGB; diskGB = [int]$o.diskGB; dir = [string]$o.dir })
+            }
+        } catch {
+            # Keep the unreadable file: saving a new list would otherwise lose track of the VMs
+            $script:LocalLoadErr = "Could not read the list of VMs on this PC: $($_.Exception.Message) (kept as vms.json.bad)"
+            Copy-Item $script:VmsPath "$($script:VmsPath).bad" -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Build-Locals
+}
+function Save-Locals { ConvertTo-Json -InputObject @($script:LocalList) -Depth 4 | Set-Content -Path $script:VmsPath -Encoding UTF8; Build-Locals }
+function Build-Locals {
+    $script:Locals = [ordered]@{}
+    foreach ($e in $script:LocalList) {
+        $state = [string]$script:LocalState[$e.id]
+        $power = switch ($state) { '' { 'VM unknown' } 'Running' { 'VM running' } 'Off' { 'VM stopped' } default { 'VM ' + $state.ToLower() } }
+        $key = "local:$($e.id)".ToLower()
+        $script:Locals[$key] = [pscustomobject]@{ id = $key; name = $e.name; IsLocal = $true; Entry = $e; power = $power; os = $(if ($e.windows) { 'Windows' } else { 'Linux' })
+            pip = ''; priv = ''; size = "$($e.cpu) cores, $($e.memoryGB) GB"; rg = ''; loc = ''; subName = 'This PC'; user = 'Hyper-V'; comp = ''; nic = ''; ext = @() }
+    }
+}
+
+# Every Hyper-V operation runs in the background through this one script
+$script:HvWork = {
+    param($a)
+    $ErrorActionPreference = 'Stop'
+    function Get-Keyboard([string]$id) { Get-CimInstance -Namespace 'root\virtualization\v2' -ClassName Msvm_Keyboard -Filter "SystemName='$id'" }
+    try {
+        Import-Module Hyper-V
+        switch ($a.Op) {
+            'state' {
+                $all = @{}; foreach ($m in @(Get-VM)) { $all[$m.Id.ToString()] = [string]$m.State }
+                $r = @{}; foreach ($id in @($a.Ids)) { $r[$id] = $(if ($all.ContainsKey($id)) { $all[$id] } else { 'missing' }) }
+                return @{ States = $r }
+            }
+            'create' {
+                $vm = $null
+                New-Item -ItemType Directory -Path $a.Dir | Out-Null      # fails if it exists, so the cleanup below only removes what was made here
+                try {
+                    $disk = Join-Path $a.Dir 'disk.vhdx'
+                    New-VHD -Path $disk -SizeBytes ([int64]$a.DiskGB * 1GB) -Dynamic | Out-Null
+                    $vm = New-VM -Name $a.Name -Generation 2 -MemoryStartupBytes ([int64]$a.MemoryGB * 1GB) -Path $a.Dir -VHDPath $disk
+                    Set-VM -VM $vm -ProcessorCount $a.Cpu -StaticMemory -AutomaticCheckpointsEnabled $false -AutomaticStartAction Nothing -AutomaticStopAction ShutDown
+                    # 'Default Switch' has a fixed id but a translated name
+                    $sw = Get-VMSwitch -Id 'c08cb7b8-9b3c-408e-8e30-5e16a3aeb444' -ErrorAction SilentlyContinue
+                    if (-not $sw) { $sw = Get-VMSwitch -SwitchType External -ErrorAction SilentlyContinue | Select-Object -First 1 }
+                    if ($sw) { Get-VMNetworkAdapter -VM $vm | Connect-VMNetworkAdapter -VMSwitch $sw }
+                    Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate $(if ($a.Windows) { 'MicrosoftWindows' } else { 'MicrosoftUEFICertificateAuthority' })
+                    $dvd = Add-VMDvdDrive -VM $vm -Path $a.Iso -Passthru
+                    if ($a.Windows) {
+                        Set-VMKeyProtector -VM $vm -NewLocalKeyProtector
+                        Enable-VMTPM -VM $vm
+                        # A second disc that Windows setup reads by itself; it turns on Remote Desktop
+                        $src = Join-Path $a.Dir 'setup'; New-Item -ItemType Directory -Path $src | Out-Null
+                        [IO.File]::WriteAllText((Join-Path $src 'Autounattend.xml'), $a.Answer, (New-Object Text.UTF8Encoding($false)))
+                        $iso = Join-Path $a.Dir 'setup.iso'
+                        [DeckIso]::Create($src, $iso, 'VMDECK')
+                        Remove-Item $src -Recurse -Force
+                        Add-VMDvdDrive -VM $vm -Path $iso
+                    }
+                    Set-VMFirmware -VM $vm -FirstBootDevice $dvd
+                    return @{ Id = $vm.Id.ToString(); NoNetwork = (-not $sw) }
+                } catch {
+                    $why = $_
+                    if ($vm) { try { Remove-VM -VM $vm -Force } catch { } }
+                    Remove-Item $a.Dir -Recurse -Force -ErrorAction SilentlyContinue
+                    throw $why
+                }
+            }
+            'start' {
+                $vm = Get-VM -Id $a.Id
+                $blank = $true
+                $disk = Join-Path $a.Dir 'disk.vhdx'
+                if (Test-Path $disk) { $blank = ((Get-Item $disk).Length -lt 50MB) }      # nothing installed yet
+                if ($vm.State -eq 'Paused') { Resume-VM -VM $vm }
+                elseif ($vm.State -ne 'Running') {
+                    if ($vm.State -eq 'Off') {
+                        # A missing disc image would stop the VM from starting
+                        foreach ($d in @(Get-VMDvdDrive -VM $vm)) { if ($d.Path -and -not (Test-Path $d.Path)) { Set-VMDvdDrive -VMDvdDrive $d -Path $null } }
+                        if (-not $blank) {
+                            $order = @((Get-VMFirmware -VM $vm).BootOrder)
+                            $dvd = @($order | Where-Object { $_.Device -and $_.Device.GetType().Name -eq 'DvdDrive' })
+                            if ($dvd.Count) { Set-VMFirmware -VM $vm -BootOrder (@($order | Where-Object { $dvd -notcontains $_ }) + $dvd) }
+                        }
+                    }
+                    Start-VM -VM $vm
+                }
+                return @{ Blank = $blank }
+            }
+            'presskey' {
+                # Windows' disc only starts if a key is pressed in its first seconds, so do that for the user
+                for ($i = 0; $i -lt 14; $i++) {
+                    try { Get-Keyboard $a.Id | Invoke-CimMethod -MethodName TypeKey -Arguments @{ keyCode = [uint32]13 } | Out-Null } catch { }
+                    Start-Sleep -Milliseconds 600
+                }
+                return @{ Ok = $true }
+            }
+            'shutdown' { Stop-VM -VM (Get-VM -Id $a.Id) -Force -Confirm:$false; return @{ Ok = $true } }
+            'restart'  { Restart-VM -VM (Get-VM -Id $a.Id) -Force -Confirm:$false; return @{ Ok = $true } }
+            'off'      { Stop-VM -VM (Get-VM -Id $a.Id) -TurnOff -Force -Confirm:$false; return @{ Ok = $true } }
+            'delete' {
+                $vm = @(Get-VM | Where-Object { $_.Id.ToString() -eq $a.Id })[0]
+                if ($vm) {
+                    if ($vm.State -ne 'Off') { throw 'The VM has to be shut down first.' }
+                    Remove-VM -VM $vm -Force -Confirm:$false
+                }
+                return @{ Ok = $true }
+            }
+            'cad' {
+                $r = Get-Keyboard $a.Id | Invoke-CimMethod -MethodName TypeCtrlAltDel
+                if ($r.ReturnValue -ne 0) { throw "Hyper-V returned code $($r.ReturnValue)." }
+                return @{ Ok = $true }
+            }
+            'rdp' {
+                # The address changes when the PC restarts, so it's looked up on every connection
+                foreach ($ip in @((Get-VMNetworkAdapter -VM (Get-VM -Id $a.Id)).IPAddresses | Where-Object { $_ -match '^\d+(\.\d+){3}$' -and $_ -notlike '169.254.*' })) {
+                    $c = New-Object System.Net.Sockets.TcpClient
+                    try { $h = $c.BeginConnect($ip, 3389, $null, $null); if ($h.AsyncWaitHandle.WaitOne(2000)) { $c.EndConnect($h); return @{ Ip = $ip } } } catch { } finally { $c.Close() }
+                }
+                return @{ Ip = '' }
+            }
+        }
+    } catch { return @{ Error = $_.Exception.Message } }
+}
+function Start-Hv([hashtable]$Arg, [scriptblock]$Done, $Ctx) { Start-Bg $script:HvWork $Arg $Done $Ctx }
+
+function Get-HvStatus {
+    if (-not (Get-Service vmms -ErrorAction SilentlyContinue)) { return 'off' }
+    $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if ($me.IsInRole((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-578'))) -or $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { return 'ok' }
+    return 'denied'
+}
+
+# Returns true when Hyper-V can be used. Otherwise offers to set it up, which needs admin rights and a restart or sign-out.
+function Assert-HyperV {
+    $st = Get-HvStatus
+    if ($st -eq 'ok') { return $true }
+    if ($script:HvSetup) { Log 'Hyper-V is still being set up.'; return $false }
+    $edition = ''; try { $edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID } catch { }
+    if ($st -eq 'off' -and $edition -like 'Core*') {
+        [System.Windows.Forms.MessageBox]::Show("VMs on this PC need Hyper-V, which Windows Home doesn't include. It comes with Windows Pro, Enterprise and Education.", 'Azure VM Deck') | Out-Null
+        return $false
+    }
+    $who = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $msg = if ($st -eq 'off') { "VMs on this PC run on Hyper-V, which is part of Windows but isn't turned on.`n`nTurn it on now? This also adds $($who.Name) to the 'Hyper-V Administrators' group, which gives full control of every Hyper-V VM on this PC. Windows asks for admin rights, and the PC has to restart afterwards (you choose when)." }
+           else { "Your account isn't allowed to use Hyper-V on this PC.`n`nAdd $($who.Name) to the 'Hyper-V Administrators' group now? It gives full control of every Hyper-V VM on this PC. Windows asks for admin rights, and you have to sign out and back in afterwards." }
+    if ([System.Windows.Forms.MessageBox]::Show($msg, 'Azure VM Deck', 'YesNo', 'Question') -ne 'Yes') { return $false }
+    $cmd = @"
+`$ErrorActionPreference = 'Stop'
+try {
+    if (-not (Get-Service vmms -ErrorAction SilentlyContinue)) { Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -All -NoRestart | Out-Null }
+    `$g = Get-LocalGroup -SID 'S-1-5-32-578'
+    try { Add-LocalGroupMember -Group `$g -Member '$($who.User.Value)' }
+    catch { if (`$_.FullyQualifiedErrorId -notlike 'MemberExists*') { & net.exe localgroup `$g.Name $(Q $who.Name) /add | Out-Null; if (`$LASTEXITCODE -ne 0) { exit 2 } } }
+    exit 0
+} catch { exit 1 }
+"@
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+    try {
+        $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc"
+        [void]$p.Handle      # keeps the exit code readable
+        $script:HvSetup = @{ Proc = $p; Enabling = ($st -eq 'off') }
+        Log 'Setting up Hyper-V. This can take a few minutes...'
+    } catch { Log 'Hyper-V was not set up (the admin prompt was cancelled).' }
+    return $false
+}
+function Watch-HvSetup {
+    if (-not $script:HvSetup -or -not $script:HvSetup.Proc.HasExited) { return }
+    $x = $script:HvSetup; $script:HvSetup = $null
+    $code = 1; try { $code = $x.Proc.ExitCode } catch { }
+    $m = switch ($code) {
+        0 { if ($x.Enabling) { 'Hyper-V is turned on. Restart this PC to finish, then create your VM.' } else { 'Done. Sign out of Windows and back in, then create your VM.' } }
+        2 { "Hyper-V is turned on, but your account couldn't be added to the 'Hyper-V Administrators' group. Ask your administrator to add it, then restart this PC." }
+        default { "Hyper-V couldn't be set up. Your organization may block it, or virtualization may be turned off in the PC's firmware (BIOS/UEFI)." }
+    }
+    Log $m; [System.Windows.Forms.MessageBox]::Show($m, 'Azure VM Deck') | Out-Null
+}
+
+function Watch-Locals {
+    if ($script:LocalList.Count -eq 0 -or $script:LocalPolling -or (Get-Date) -lt $script:LocalNext) { return }
+    $script:LocalNext = (Get-Date).AddSeconds(4)
+    if ((Get-HvStatus) -ne 'ok') { $script:LocalNext = (Get-Date).AddMinutes(1); return }
+    $script:LocalPolling = $true
+    Start-Hv @{ Op = 'state'; Ids = @($script:LocalList | ForEach-Object { $_.id }) } {
+        param($r, $c)
+        $script:LocalPolling = $false
+        if ($r.Error) { if ($script:LocalErr -ne $r.Error) { $script:LocalErr = $r.Error; Log ("Could not read the VMs on this PC: " + $r.Error) }; return }
+        $script:LocalErr = ''
+        $changed = $false
+        foreach ($id in @($r.States.Keys)) {
+            if ([string]$script:LocalState[$id] -ne $r.States[$id]) { $script:LocalState[$id] = $r.States[$id]; $script:PendingState.Remove("local:$id".ToLower()); $changed = $true }
+        }
+        if ($changed) { Build-Locals; Fill-Grid }
+    } $null
+}
+function Set-LocalState($e, [string]$state) { $script:LocalState[$e.id] = $state; $script:PendingState.Remove("local:$($e.id)".ToLower()); Build-Locals; Fill-Grid }
+function Set-Pending([string]$key, [string]$text) {
+    if ($text) { $script:PendingState[$key] = @{ Text = $text; Until = (Get-Date).AddMinutes(10) } } else { $script:PendingState.Remove($key) }
+    Fill-Grid
+}
+
+function Find-Iso([bool]$windows) {
+    # Newest matching image in Downloads, to save looking for it
+    try {
+        $d = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
+        $chip = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64|aarch64' } else { 'x64|amd64|x86_64' }
+        $f = Get-ChildItem -LiteralPath $d -Filter *.iso -File -ErrorAction Stop | Where-Object { $_.Name -match $chip -and (($_.Name -match 'win') -eq $windows) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($f) { return $f.FullName }
+    } catch { }
+    return ''
+}
+function Test-WrongChip([string]$iso) {
+    $n = [IO.Path]::GetFileName($iso)
+    if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { return ($n -match 'x64|amd64|x86') }
+    return ($n -match 'arm64|aarch64')
+}
+function Get-SetupAnswer {
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
+    return @"
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Turns on Remote Desktop, so the finished VM opens in a VM Deck tab. Everything else is still asked during setup. -->
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-TerminalServices-LocalSessionManager" processorArchitecture="$arch" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <fDenyTSConnections>false</fDenyTSConnections>
+    </component>
+    <component name="Networking-MPSSVC-Svc" processorArchitecture="$arch" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <FirewallGroups>
+        <FirewallGroup xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" wcm:action="add" wcm:keyValue="RemoteDesktop">
+          <Active>true</Active><Group>@FirewallAPI.dll,-28752</Group><Profile>all</Profile>
+        </FirewallGroup>
+      </FirewallGroups>
+    </component>
+  </settings>
+</unattend>
+"@
+}
+
+function New-LocalVm {
+    if (-not (Assert-HyperV)) { return }
+    $arm = ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64')
+    $hostGB = 8; try { $hostGB = [int][Math]::Round((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB) } catch { }
+    $freeGB = 0; try { $freeGB = [int][Math]::Floor((New-Object IO.DriveInfo([IO.Path]::GetPathRoot($script:AppDir))).AvailableFreeSpace / 1GB) } catch { }
+    $f = New-Dialog 'New VM on this PC' 540 392
+    $mk = { param($t, $y) $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.SetBounds(12, $y + 4, 116, 20); $f.Controls.Add($l) }
+    $num = { param($y, $min, $max, $val, $step) $n = New-Object System.Windows.Forms.NumericUpDown; $n.SetBounds(130, $y, 80, 24); $n.Minimum = $min; $n.Maximum = $max; $n.Increment = $step; $n.Value = [Math]::Min($max, [Math]::Max($min, $val)); $n }
+    & $mk 'System:' 12;          $cs = New-Object System.Windows.Forms.ComboBox; $cs.DropDownStyle = 'DropDownList'; $cs.SetBounds(130, 12, 180, 24); [void]$cs.Items.AddRange(@('Windows 11', 'Linux')); $cs.SelectedIndex = 0
+    & $mk 'Name:' 46;            $tn = New-Object System.Windows.Forms.TextBox; $tn.SetBounds(130, 46, 398, 24)
+    & $mk 'Installer image:' 80; $ti = New-Object System.Windows.Forms.TextBox; $ti.SetBounds(130, 80, 316, 24); $ti.Text = Find-Iso $true
+    $bi = New-Object System.Windows.Forms.Button; $bi.Text = 'Browse...'; $bi.SetBounds(452, 79, 76, 26)
+    $lk = New-Object System.Windows.Forms.LinkLabel; $lk.SetBounds(130, 108, 398, 20)
+    & $mk 'Memory (GB):' 134;    $nm = & $num 134 4 ([Math]::Max(4, $hostGB - 8)) 8 1
+    & $mk 'Processor cores:' 168; $nc = & $num 168 2 ([Math]::Max(2, [Environment]::ProcessorCount)) 4 1
+    & $mk 'Disk (GB):' 202;      $nd = & $num 202 64 1024 64 16
+    $go = New-Object System.Windows.Forms.CheckBox; $go.Text = 'Start it now and install'; $go.Checked = $true; $go.SetBounds(130, 236, 300, 22)
+    $help = New-Object System.Windows.Forms.Label; $help.SetBounds(12, 264, 516, 80)
+    $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Create'; $ok.SetBounds(352, 352, 85, 28); $ok.DialogResult = 'OK'
+    $ca = New-Object System.Windows.Forms.Button; $ca.Text = 'Cancel'; $ca.SetBounds(443, 352, 85, 28); $ca.DialogResult = 'Cancel'
+    $f.Controls.AddRange(@($cs, $tn, $ti, $bi, $lk, $nm, $nc, $nd, $go, $help, $ok, $ca)); $f.AcceptButton = $ok; $f.CancelButton = $ca
+    $upd = {
+        $w = ($cs.SelectedIndex -eq 0)
+        $lk.Text = $(if ($w) { 'Get Windows 11 from Microsoft' } else { 'Get Ubuntu' })
+        $help.Text = "This PC has $hostGB GB of memory, and $freeGB GB of disk space free. The disk file starts small and grows as the VM fills up." + $(if ($w) { " Choose Windows 11 Pro in setup; Home can't use Remote Desktop. Windows needs its own license to be activated." } else { '' })
+    }
+    $cs.add_SelectedIndexChanged({
+        $w = ($cs.SelectedIndex -eq 0)
+        $nm.Minimum = $(if ($w) { 4 } else { 1 }); $nc.Minimum = $(if ($w) { 2 } else { 1 }); $nd.Minimum = $(if ($w) { 64 } else { 8 })
+        $nm.Value = [Math]::Min($nm.Maximum, $(if ($w) { 8 } else { 4 })); $nd.Value = $(if ($w) { 64 } else { 32 })
+        $ti.Text = Find-Iso $w
+        & $upd
+    })
+    & $upd
+    $lk.add_LinkClicked({ Start-Process $(if ($cs.SelectedIndex -eq 0) { if ($arm) { 'https://www.microsoft.com/software-download/windows11arm64' } else { 'https://www.microsoft.com/software-download/windows11' } } else { if ($arm) { 'https://ubuntu.com/download/desktop/arm64' } else { 'https://ubuntu.com/download/desktop' } }) })
+    $bi.add_Click({ $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Choose an installer image'; $d.Filter = 'Disc images|*.iso'; if ($d.ShowDialog() -eq 'OK') { $ti.Text = $d.FileName } })
+    while ($true) {
+        if ($f.ShowDialog($script:Form) -ne 'OK') { return }
+        $name = $tn.Text.Trim(); $iso = $ti.Text.Trim().Trim('"')
+        $problem = if (-not $name) { 'Give the VM a name.' }
+                   elseif (@($script:LocalList | Where-Object { $_.name -eq $name }).Count) { 'A VM on this PC already has that name.' }
+                   elseif ($iso -notlike '*.iso' -or -not (Test-Path -LiteralPath $iso -PathType Leaf)) { 'Choose the installer image (ISO) to install from.' }
+                   elseif (Test-WrongChip $iso) { if ($arm) { 'That image is for Intel and AMD PCs. This PC needs the ARM64 version.' } else { 'That image is for ARM PCs. This PC needs the x64 version.' } }
+        if (-not $problem) { break }
+        [System.Windows.Forms.MessageBox]::Show($problem, 'Azure VM Deck') | Out-Null
+    }
+    $e = [pscustomobject]@{ id = ''; name = $name; windows = ($cs.SelectedIndex -eq 0); iso = $iso; cpu = [int]$nc.Value; memoryGB = [int]$nm.Value; diskGB = [int]$nd.Value
+                            dir = (Join-Path $script:AppDir ('vms\' + [guid]::NewGuid().ToString('N').Substring(0, 8))) }
+    Log "Creating $name on this PC..."
+    Start-Hv @{ Op = 'create'; Name = $name; Windows = $e.windows; Iso = $iso; Cpu = $e.cpu; MemoryGB = $e.memoryGB; DiskGB = $e.diskGB; Dir = $e.dir; Answer = (Get-SetupAnswer) } {
+        param($r, $c)
+        if ($r.Error) { Log ("Could not create {0}: {1}" -f $c.E.name, $r.Error); [System.Windows.Forms.MessageBox]::Show("Could not create $($c.E.name).`n`n$($r.Error)", 'Azure VM Deck', 'OK', 'Warning') | Out-Null; return }
+        $c.E.id = $r.Id
+        $script:LocalState[$r.Id] = 'Off'
+        [void]$script:LocalList.Add($c.E); Save-Locals; Fill-Grid
+        Log ("{0} was created.{1}" -f $c.E.name, $(if ($r.NoNetwork) { ' No Hyper-V network switch was found, so it has no network yet.' } else { '' }))
+        if ($c.Start) { Start-Local $c.E $true $false }
+    } @{ E = $e; Start = $go.Checked }
+}
+
+function Start-Local($e, [bool]$open, [bool]$separate) {
+    $key = "local:$($e.id)".ToLower()
+    if ($script:PendingState.ContainsKey($key)) { Log "$($e.name) is busy - try again in a moment."; return }
+    if (-not (Assert-HyperV)) { return }
+    Set-Pending $key 'starting'; Log "Starting $($e.name)..."
+    Start-Hv @{ Op = 'start'; Id = $e.id; Dir = $e.dir } {
+        param($r, $c)
+        if ($r.Error) { Set-Pending $c.Key ''; Log ("{0}: {1}" -f $c.E.name, $r.Error); [System.Windows.Forms.MessageBox]::Show("Could not start $($c.E.name).`n`n$($r.Error)", 'Azure VM Deck', 'OK', 'Warning') | Out-Null; return }
+        Set-LocalState $c.E 'Running'
+        $installing = $r.Blank -and $c.E.iso
+        Log ("{0} is running.{1}" -f $c.E.name, $(if ($installing) { ' Follow the installer on its screen.' } else { '' }))
+        if ($installing -and $c.E.windows) { Start-Hv @{ Op = 'presskey'; Id = $c.E.id } { param($r2, $c2) } $null }
+        if ($c.Open) { Open-Console $script:Locals[$c.Key] $c.Separate }
+    } @{ E = $e; Key = $key; Open = $open; Separate = $separate }
+}
+
+function Invoke-LocalPower([string]$verb, $list) {
+    $label = switch ($verb) { 'start' { 'Start' } 'restart' { 'Restart' } 'off' { 'Force off' } default { 'Shut down' } }
+    if ($verb -eq 'start') {
+        foreach ($v in $list) { if ($v.power -eq 'VM running') { Log "$($v.name) is already running." } else { Start-Local $v.Entry $false $false } }
+        return
+    }
+    if (-not (Assert-HyperV)) { return }
+    $on = @($list | Where-Object { $_.power -eq 'VM running' })
+    if ($on.Count -eq 0) { Log "$label only applies to running VMs."; return }
+    $names = ($on | ForEach-Object { $_.name }) -join ', '
+    $warn = switch ($verb) { 'restart' { 'This is an immediate restart. Unsaved work in the VM is lost.' } 'off' { 'This is like pulling the plug. Unsaved work in the VM is lost.' } default { 'Open sessions to it end, and apps in the VM are closed even if they have unsaved work.' } }
+    if ([System.Windows.Forms.MessageBox]::Show("${label}: $names ?`n`n$warn", 'Azure VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
+    foreach ($v in $on) {
+        Set-Pending $v.id $(switch ($verb) { 'restart' { 'restarting' } 'off' { 'turning off' } default { 'shutting down' } })
+        Log "$label $($v.name)..."
+        Start-Hv @{ Op = $verb; Id = $v.Entry.id } {
+            param($r, $c)
+            Set-Pending $c.Key ''
+            if ($r.Error) { Log ("{0}: {1} failed - {2}{3}" -f $c.E.name, $c.Label, $r.Error, $(if ($c.Verb -eq 'shutdown') { ' Shut it down from inside, or right-click it and choose Force off.' } else { '' })); return }
+            if ($c.Verb -eq 'restart') { Log "$($c.E.name) is restarting." } else { Set-LocalState $c.E 'Off'; Log "$($c.E.name) is off." }
+        } @{ E = $v.Entry; Key = $v.id; Verb = $verb; Label = $label }
+    }
+}
+
+function Remove-LocalVms {
+    $sel = @(Get-SelectedVms | Where-Object { $_.IsLocal })
+    if ($sel.Count -eq 0) { Log 'Select a VM on this PC first.'; return }
+    if (-not (Assert-HyperV)) { return }
+    if (@($sel | Where-Object { $_.power -notin @('VM stopped', 'VM missing') }).Count) { [System.Windows.Forms.MessageBox]::Show('Shut down the VM before deleting it.', 'Azure VM Deck') | Out-Null; return }
+    $names = ($sel | ForEach-Object { $_.name }) -join ', '
+    if ([System.Windows.Forms.MessageBox]::Show("Delete $names ?`n`nThe VM is removed from Hyper-V and its files, including its disk, move to the Recycle Bin. If they are too large for the Recycle Bin, Windows asks before deleting them for good.", 'Azure VM Deck', 'OKCancel', 'Warning', 'Button2') -ne 'OK') { return }
+    foreach ($v in $sel) {
+        foreach ($s in @($script:Sessions | Where-Object { $_.Vm.id -eq $v.id })) { Close-Session $s }
+        Start-Hv @{ Op = 'delete'; Id = $v.Entry.id } {
+            param($r, $c)
+            if ($r.Error) { Log ("Could not delete {0}: {1}" -f $c.name, $r.Error); return }
+            [void]$script:LocalList.Remove($c.Entry); $script:LocalState.Remove($c.Entry.id); [void]$script:Favs.Remove($c.id); Save-Favs; Save-Locals; Remove-Cred $c.id; Fill-Grid
+            $dir = $c.Entry.dir
+            # Only ever remove a folder this app made
+            if (-not $dir -or (Split-Path $dir -Parent) -ne (Join-Path $script:AppDir 'vms') -or -not (Test-Path -LiteralPath $dir)) { Log "$($c.name) was deleted."; return }
+            try {
+                # Give the folder the VM's name, so it's recognizable in the Recycle Bin
+                $named = Join-Path (Split-Path $dir -Parent) ((($c.name -replace '[\\/:*?"<>|]', '-').TrimEnd('. ')) + ' (VM Deck ' + (Split-Path $dir -Leaf) + ')')
+                try { Rename-Item -LiteralPath $dir -NewName (Split-Path $named -Leaf) -ErrorAction Stop; $dir = $named } catch { }
+                Add-Type -AssemblyName Microsoft.VisualBasic
+                [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($dir, 'AllDialogs', 'SendToRecycleBin')
+                Log "$($c.name) was moved to the Recycle Bin."
+            } catch { Log ("{0} was removed from Hyper-V, but its files are still in {1} ({2})" -f $c.name, $dir, $_.Exception.Message) }
+        } $v
+    }
+}
+
+# Remote Desktop when the VM is ready for it (it resizes and shares the clipboard); otherwise the VM's own screen
+function Connect-Local($v, [bool]$separate) {
+    if ($v.power -ne 'VM running') { Start-Local $v.Entry $true $separate; return }
+    if (-not (Assert-HyperV)) { return }
+    if (-not $v.Entry.windows) { Open-Console $v $separate; return }
+    Log "Checking whether $($v.name) is ready for Remote Desktop..."
+    Start-Hv @{ Op = 'rdp'; Id = $v.Entry.id } {
+        param($r, $c)
+        if (-not $r.Ip) { Log "$($c.Vm.name) isn't ready for Remote Desktop yet, so this is its own screen."; Open-Console $c.Vm $c.Separate; return }
+        $login = @{ Auth = 'Other'; User = ''; Host = ''; Route = 'Direct'; Bastion = '' }
+        $clsid = Get-RdpClsid
+        if ($c.Separate -or -not $clsid) { Connect-External $c.Vm $login $r.Ip; return }
+        $creds = Get-Creds $c.Vm $login
+        if ($creds) { Open-Session $c.Vm $login $r.Ip $creds $clsid $null }
+    } @{ Vm = $v; Separate = $separate }
+}
+function Open-HvWindow($v) {
+    try { Start-Process vmconnect.exe -ArgumentList "localhost -G $($v.Entry.id)"; Log "Opened $($v.name) in a Hyper-V window." }
+    catch { Log ("Could not open the Hyper-V window: " + $_.Exception.Message) }
+}
+function Open-Console($v, [bool]$separate) {
+    if (-not $v) { return }
+    $clsid = Get-RdpClsid
+    if ($separate -or -not $clsid) { Open-HvWindow $v; return }
+    $s = @($script:Sessions | Where-Object { $_.Vm.id -eq $v.id -and $_.Login.Auth -eq 'Console' -and -not $_.Closing })[0]
+    if ($s) { Show-Session $s; if ($s.LastState -eq 0) { [void](Start-RdpConnect $s) }; return }
+    Open-Session $v @{ Auth = 'Console'; User = ''; Host = ''; Route = 'Direct'; Bastion = '' } 'localhost' $null $clsid $null 2179
+}
+
 # ---------------- SSH ----------------
 function Q([string]$x) { return "'" + ($x -replace "'", "''") + "'" }
 
@@ -434,7 +875,10 @@ function Refresh-Vms {
         foreach ($s in $subs) {
             Start-Bg $script:SubVmsWork $s {
                 param($r2, $ctx2)
-                if ($r2.Error) { $script:LoadErrs += ("{0} ({1}): {2}" -f $r2.Sub.name, $r2.Sub.user, $r2.Error) }
+                if ($r2.Error) {
+                    $script:LoadErrs += ("{0} ({1}): {2}" -f $r2.Sub.name, $r2.Sub.user, $r2.Error)
+                    foreach ($k in @($script:Vms.Keys)) { if ($k -like "/subscriptions/$($r2.Sub.id)/*") { $script:NewVms[$k] = $script:Vms[$k] } }
+                }
                 else {
                     foreach ($v in $r2.Vms) {
                         $v | Add-Member -NotePropertyName subName -NotePropertyValue $r2.Sub.name -Force
@@ -444,6 +888,7 @@ function Refresh-Vms {
                 }
                 $script:Pending--
                 if ($script:Pending -le 0) {
+                    foreach ($k in @($script:PendingState.Keys)) { if ($k -notlike 'local:*' -and (-not $script:NewVms.Contains($k) -or -not $script:Vms.Contains($k) -or $script:NewVms[$k].power -ne $script:Vms[$k].power)) { $script:PendingState.Remove($k) } }
                     $script:Vms = $script:NewVms
                     Fill-Grid
                     $script:Loading = $false; $script:RefreshBtn.Enabled = $true
@@ -460,12 +905,12 @@ function Fill-Grid {
     $script:Grid.Rows.Clear()
     $filter = $script:SearchBox.Text.Trim()
     $onlyFav = $script:FavOnly.Checked
-    $keys = @(@($script:Vms.Keys) + @($script:Others.Keys)) | Sort-Object @{ Expression = { -not $script:Favs.Contains($_) } }, @{ Expression = { $script:Others.Contains($_) } }, @{ Expression = { (Get-Entry $_).name } }
+    $keys = @(@($script:Vms.Keys) + @($script:Locals.Keys) + @($script:Others.Keys)) | Sort-Object @{ Expression = { -not $script:Favs.Contains($_) } }, @{ Expression = { if ($script:Others.Contains($_)) { 2 } elseif ($script:Locals.Contains($_)) { 1 } else { 0 } } }, @{ Expression = { (Get-Entry $_).name } }
     foreach ($key in $keys) {
         $v = Get-Entry $key
         $isFav = $script:Favs.Contains($key)
         if ($onlyFav -and -not $isFav) { continue }
-        if ($filter -and -not ("$($v.name) $($v.rg) $($v.subName) $($v.user) $($v.loc) $($v.os) $($v.pip)" -like "*$filter*")) { continue }
+        if ($filter -and -not ("$($v.name) $($v.rg) $($v.subName) $($v.user) $($v.loc) $($v.os) $($v.pip) $($v.priv)" -like "*$filter*")) { continue }
         if ($v.IsOther) {
             $star = if ($isFav) { [string][char]0x2605 } else { [string][char]0x2606 }
             $i = $script:Grid.Rows.Add($star, $v.name, 'Other computer', $v.os, 'Direct', ("{0}:{1}" -f $v.Entry.address, $v.Entry.port), $v.os, '', '', '', 'Other computers', $v.Entry.user)
@@ -480,23 +925,35 @@ function Fill-Grid {
         $ip = if ($v.pip) { $v.pip } else { $v.priv }
         $star = if ($isFav) { [string][char]0x2605 } else { [string][char]0x2606 }
         $via = Get-RouteLabel $login
-        $i = $script:Grid.Rows.Add($star, $v.name, $state, $login.Auth, $via, $ip, $v.os, $v.size, $v.rg, $v.loc, $v.subName, $v.user)
+        $how = $login.Auth
+        if ($v.IsLocal) { $how = 'Local'; $via = 'Direct' }
+        $wait = $script:PendingState[$key]
+        if ($wait) { if ((Get-Date) -gt $wait.Until) { $script:PendingState.Remove($key) } else { $state = $wait.Text } }
+        $i = $script:Grid.Rows.Add($star, $v.name, $state, $how, $via, $ip, $v.os, $v.size, $v.rg, $v.loc, $v.subName, $v.user)
         $row = $script:Grid.Rows[$i]
         $row.Tag = $key
         if ($isFav) { $row.Cells[0].Style.ForeColor = [System.Drawing.Color]::Goldenrod }
-        $color = switch -Regex ($state) { '^running' { 'ForestGreen' } 'deallocated|stopped' { 'Gray' } default { 'DarkOrange' } }
+        $color = switch -Regex ($state) { '^running$' { 'ForestGreen' } '^(deallocated|stopped)$' { 'Gray' } default { 'DarkOrange' } }
         $row.Cells[2].Style.ForeColor = [System.Drawing.Color]::$color
         if ($sel -contains $key) { $row.Selected = $true }
     }
     if ($sel.Count -eq 0) { $script:Grid.ClearSelection() }
-    $script:CountLabel.Text = "{0} of {1} shown" -f $script:Grid.Rows.Count, ($script:Vms.Count + $script:Others.Count)
+    $script:CountLabel.Text = "{0} of {1} shown" -f $script:Grid.Rows.Count, ($script:Vms.Count + $script:Locals.Count + $script:Others.Count)
+    $script:EmptyLabel.Visible = ($script:Grid.Rows.Count -eq 0 -and -not $script:Loading)
+    $script:EmptyLabel.Text = $(if ($script:Vms.Count + $script:Locals.Count + $script:Others.Count) { 'No matches. Change the search or turn off Favorites only.' } else { 'No VMs yet. Sign in with Accounts, create a VM on this PC, or add a computer outside Azure.' })
 }
 
 # ---------------- Power actions ----------------
 function Invoke-VmAction([string]$verb, [string]$label, $list) {
     $vms = if ($list) { @($list) } else { @(Get-SelectedVms) }
-    if (@($vms | Where-Object { $_.IsOther }).Count) { Log 'Start, stop and restart only apply to Azure VMs - other computers were skipped.' }
+    if (@($vms | Where-Object { $_.IsOther }).Count) { Log "Start, stop and restart don't apply to other computers - they were skipped." }
     $vms = @($vms | Where-Object { -not $_.IsOther })
+    $mine = @($vms | Where-Object { $_.IsLocal })
+    if ($mine.Count) {
+        Invoke-LocalPower $(if ($verb -eq 'deallocate') { 'shutdown' } else { $verb }) $mine
+        $vms = @($vms | Where-Object { -not $_.IsLocal })
+        if ($vms.Count -eq 0) { return }
+    }
     if ($vms.Count -eq 0) { Log 'Select one or more VMs first.'; return }
     if ($verb -ne 'start') {
         $names = ($vms | ForEach-Object { $_.name }) -join ', '
@@ -505,7 +962,8 @@ function Invoke-VmAction([string]$verb, [string]$label, $list) {
     }
     foreach ($v in $vms) {
         Log ("{0} {1}..." -f $label, $v.name)
-        foreach ($r in $script:Grid.Rows) { if ($r.Tag -eq $v.id.ToLower()) { $r.Cells[2].Value = "$label requested"; $r.Cells[2].Style.ForeColor = [System.Drawing.Color]::DarkOrange } }
+        # A restart doesn't change the state Azure reports, so its label only stays for a minute
+        $script:PendingState[$v.id.ToLower()] = @{ Text = "$label requested"; Until = (Get-Date).AddMinutes($(if ($verb -eq 'restart') { 1 } else { 10 })) }
         Start-Bg {
             param($a)
             $o = az vm $a.Verb --ids $a.Id --no-wait 2>&1
@@ -513,9 +971,10 @@ function Invoke-VmAction([string]$verb, [string]$label, $list) {
         } @{ Verb = $verb; Id = $v.id } {
             param($r, $ctx)
             if ($r.Ok) { Log ("{0}: {1} accepted by Azure" -f $ctx.Name, $ctx.Label) }
-            else { Log ("{0}: {1} failed - {2}" -f $ctx.Name, $ctx.Label, $r.Out) }
-        } @{ Name = $v.name; Label = $label }
+            else { Set-Pending $ctx.Key ''; Log ("{0}: {1} failed - {2}" -f $ctx.Name, $ctx.Label, $r.Out) }
+        } @{ Name = $v.name; Label = $label; Key = $v.id.ToLower() }
     }
+    Fill-Grid
     $script:FastUntil = (Get-Date).AddMinutes(5)
 }
 
@@ -524,6 +983,7 @@ function Show-LoginSettings {
     $vms = @(Get-SelectedVms)
     if ($vms.Count -ne 1) { Log 'Select exactly one VM to change how you sign in to it.'; return }
     if ($vms[0].IsOther) { Edit-Computer $vms[0].Entry; return }
+    if ($vms[0].IsLocal) { Log 'VMs on this PC have no connection settings: they open in a tab by themselves.'; return }
     $v = $vms[0]; $cur = Get-Login $v
     $f = New-Dialog "Connection settings - $($v.name)" 504 380
     $l1 = New-Object System.Windows.Forms.Label; $l1.Text = 'Sign in with:'; $l1.SetBounds(12, 16, 110, 20)
@@ -575,11 +1035,11 @@ function Show-LoginSettings {
     $help = New-Object System.Windows.Forms.Label; $help.SetBounds(12, 232, 478, 100)
     $upd = {
         $k = @($choices.Keys)[$cb.SelectedIndex]
-        $tu.Enabled = ($k -in @('Local', 'Domain', 'SSH'))
+        $tu.Enabled = ($k -in @('Local', 'Domain', 'SSH', 'Entra'))
         $isS = ($k -eq 'SSH'); $csh.Enabled = $isS; $tkf.Enabled = $isS; $bkf.Enabled = $isS
         $help.Text = switch ($k) {
             'Local'  { "Uses an account that exists on the VM itself. Enter its username, or leave it blank and Windows asks. The app asks for the password and can remember it, encrypted, for your Windows account only." }
-            'Entra'  { "Signs in with your Entra ID account (user@tenant). Connects by computer name ($($v.comp)), so the app adds a hosts entry the first time - Windows will ask for admin rights once. You need the 'Virtual Machine Administrator/User Login' role on the VM." }
+            'Entra'  { "Signs in with your Entra ID account. Username is optional (user@tenant). Connects by computer name ($($v.comp)), so the app adds a hosts entry the first time - Windows will ask for admin rights once. You need the 'Virtual Machine Administrator/User Login' role on the VM." }
             'Domain' { "For VMs joined to an Active Directory domain. Enter DOMAIN\username or user@domain." }
             'Ask'    { "Windows shows an empty sign-in box, so you can type any account each time." }
             'SSH'    { "Opens SSH in a console window (Linux VMs). Sign in with a password, an SSH key file (for example the .pem Azure gave you), or Entra ID if the VM has Entra sign-in for Linux turned on." }
@@ -887,6 +1347,7 @@ function Connect-VmSeparate {
 
 function Connect-OneVm($v, [bool]$separate, [bool]$forceAsk) {
     if ($v.IsOther) { Connect-Other $v $separate; return }
+    if ($v.IsLocal) { Connect-Local $v $separate; return }
     if ($v.power -ne 'VM running') {
         $ans = [System.Windows.Forms.MessageBox]::Show("$($v.name) is $($v.power -replace '^VM ','').`n`nStart it now? Azure VM Deck will connect automatically when it's ready.", 'Azure VM Deck', 'YesNo', 'Question')
         if ($ans -eq 'Yes') { Start-AndConnect $v $separate }
@@ -1135,6 +1596,8 @@ function Show-TabMenu($ws, $pt) {
     $all.add_Click({ param($sender, $e) $t = $sender.Tag; foreach ($o in @($script:Workspaces | Where-Object { $_ -ne $t })) { if ($t.Tiles.Count -ge 8) { Log 'This tab is full (8 sessions) - the rest stay in their own tabs.'; break }; Merge-Workspace $o $t } })
     $split = $m.Items.Add('Split into separate tabs'); $split.Tag = $ws; $split.Enabled = ($ws.Tiles.Count -gt 1)
     $split.add_Click({ param($sender, $e) $t = $sender.Tag; foreach ($x in @($t.Tiles | Select-Object -Skip 1)) { [void](Move-Tile $x (New-Workspace)) } })
+    $dis = $m.Items.Add('Disconnect all in this tab'); $dis.Tag = $ws
+    $dis.add_Click({ param($sender, $e) foreach ($x in @($sender.Tag.Tiles)) { Close-Session $x } })
     $m.Show($script:Tabs, $pt)
 }
 
@@ -1167,7 +1630,7 @@ function Open-Session($v, $login, [string]$addr, $creds, [string]$clsid, $bastio
     $nm.Font = New-Object System.Drawing.Font($nm.Font, [System.Drawing.FontStyle]::Bold); $nm.Text = $(if ($bastion) { "$($v.name) (Bastion)" } else { $v.name })
     $bFocus = New-Object System.Windows.Forms.Button; $bFocus.Text = 'Focus'; $bFocus.AutoSize = $true
     $bRe = New-Object System.Windows.Forms.Button; $bRe.Text = 'Reconnect'; $bRe.AutoSize = $true; $bRe.Visible = $false
-    $bOther = New-Object System.Windows.Forms.Button; $bOther.Text = 'Try another way'; $bOther.AutoSize = $true; $bOther.Visible = $false
+    $bOther = New-Object System.Windows.Forms.Button; $bOther.Text = $(if ($login.Auth -eq 'Console') { 'Open Hyper-V window' } else { 'Try another way' }); $bOther.AutoSize = $true; $bOther.Visible = $false
     $bFull = New-Object System.Windows.Forms.Button; $bFull.Text = 'Full screen'; $bFull.AutoSize = $true
     $bMore = New-Object System.Windows.Forms.Button; $bMore.Text = 'More...'; $bMore.AutoSize = $true
     $bClose = New-Object System.Windows.Forms.Button; $bClose.Text = 'Disconnect'; $bClose.AutoSize = $true
@@ -1179,7 +1642,7 @@ function Open-Session($v, $login, [string]$addr, $creds, [string]$clsid, $bastio
 
     $s = [pscustomobject]@{ Name = $v.name; Vm = $v; Login = $login; Addr = $addr; Creds = $creds; Ws = $ws; Tile = $tile; Panel = $panel
                             Ax = $null; Status = $st; Re = $bRe; Other = $bOther; FocusBtn = $bFocus; LastState = -1; Closing = $false; ResizeAt = $null; Started = Get-Date
-                            Bastion = $bastion; Tunnel = $null; Port = $(if ($port -and $port -ne 3389) { $port } else { 0 }); TunnelLog = ''; Pending = $null; WaitUntil = $null; Thumb = $null; ThumbAt = $null; Card = $null }
+                            Bastion = $bastion; Tunnel = $null; Port = $(if ($port -and $port -ne 3389) { $port } else { 0 }); TunnelLog = ''; Pending = $null; WaitUntil = $null; Thumb = $null; ThumbAt = $null; Card = $null; Window = $null; Holder = $null; Busy = $true }
     [void]$ws.Tiles.Add($s)
     [void]$script:Sessions.Add($s)
     Layout-Workspace $ws
@@ -1188,35 +1651,41 @@ function Open-Session($v, $login, [string]$addr, $creds, [string]$clsid, $bastio
     $ax.Dock = 'Fill'
     $panel.Controls.Add($ax)
     $ax.CreateControl()
-    $s.Ax = $ax
+    $s.Ax = $ax; $s.Busy = $false
+    if ($s.Closing) { Remove-Session $s 'closed'; return }
 
     $menu = New-Object System.Windows.Forms.ContextMenuStrip
     $mi1 = $menu.Items.Add('Type clipboard into this VM'); $mi1.Tag = $s
-    $mi2 = $menu.Items.Add('Open in a separate window'); $mi2.Tag = $s
-    $mi3 = $menu.Items.Add('Try another way to connect'); $mi3.Tag = $s
+    $mi5 = $menu.Items.Add('Send Ctrl+Alt+Del'); $mi5.Tag = $s
+    $mi6 = $menu.Items.Add('Open in its own window'); $mi6.Tag = $s
+    $mi2 = $menu.Items.Add($(if ($login.Auth -eq 'Console') { 'Reopen in a Hyper-V window' } else { 'Reopen in the Remote Desktop app' })); $mi2.Tag = $s
+    $mi3 = $menu.Items.Add($(if ($login.Auth -eq 'Console') { 'Switch to Remote Desktop' } elseif ($v.IsLocal) { "Switch to the VM's own screen" } else { 'Try another way to connect' })); $mi3.Tag = $s
+    $mi3.Enabled = -not ($login.Auth -eq 'Console' -and $v.os -ne 'Windows')
+    $mi5.add_Click({ param($sender, $e) Send-CtrlAltDel $sender.Tag })
+    $mi6.add_Click({ param($sender, $e) Open-SessionWindow $sender.Tag })
     $mi4 = $menu.Items.Add('Move to its own tab'); $mi4.Tag = $s
     $mi4.add_Click({ param($sender, $e) $x = $sender.Tag; if ($x.Ws.Tiles.Count -gt 1) { $nw = New-Workspace; [void](Move-Tile $x $nw); $script:Tabs.SelectedTab = $nw.Page } })
     $mi1.add_Click({ param($sender, $e) Type-Clipboard $sender.Tag })
-    $mi2.add_Click({ param($sender, $e) $x = $sender.Tag; Close-Session $x; if ($x.Bastion) { Start-BastionExternal $x.Vm $x.Bastion $false } else { Connect-External $x.Vm $x.Login $x.Addr } })
-    $mi3.add_Click({ param($sender, $e) $x = $sender.Tag; Close-Session $x; Connect-OneVm $x.Vm $false $true })
+    $mi2.add_Click({ param($sender, $e) $x = $sender.Tag; Close-Session $x; if ($x.Login.Auth -eq 'Console') { Open-HvWindow $x.Vm } elseif ($x.Bastion) { Start-BastionExternal $x.Vm $x.Bastion $false } else { Connect-External $x.Vm $x.Login $x.Addr } })
+    $mi3.add_Click({ param($sender, $e) Switch-Session $sender.Tag })
     $bMore.Tag = $menu
     $bMore.add_Click({ param($sender, $e) $sender.Tag.Show($sender, (New-Object System.Drawing.Point(0, $sender.Height))) })
     $bFull.Tag = $s; $bFull.add_Click({ param($sender, $e) Enter-FullScreen $sender.Tag })
     $bFocus.Tag = $s; $bRe.Tag = $s; $bOther.Tag = $s; $bClose.Tag = $s; $panel.Tag = $s
     $bFocus.add_Click({ param($sender, $e) $x = $sender.Tag; $x.Ws.Focused = $(if ($x.Ws.Focused -eq $x) { $null } else { $x }); Layout-Workspace $x.Ws })
     $bRe.add_Click({ param($sender, $e) Reconnect-Session $sender.Tag })
-    $bOther.add_Click({ param($sender, $e) $x = $sender.Tag; Close-Session $x; Connect-OneVm $x.Vm $false $true })
+    $bOther.add_Click({ param($sender, $e) $x = $sender.Tag; if ($x.Login.Auth -eq 'Console') { Close-Session $x; Open-HvWindow $x.Vm } else { Switch-Session $x } })
     $bClose.add_Click({ param($sender, $e) Close-Session $sender.Tag })
     $panel.add_Resize({ param($sender, $e) if ($sender.Tag) { $sender.Tag.ResizeAt = (Get-Date).AddMilliseconds(700) } })
 
     if (-not $ax.Ocx) {
         Log 'The Remote Desktop control could not start - opening a separate window.'; Remove-Session $s 'could not start'
-        if ($bastion) { Start-BastionExternal $v $bastion $false } else { Connect-External $v $login $addr }
+        if ($login.Auth -eq 'Console') { Open-HvWindow $v } elseif ($bastion) { Start-BastionExternal $v $bastion $false } else { Connect-External $v $login $addr }
         return
     }
     Sync-Overview
     if ($bastion) { Start-Tunnel $s; return }
-    if (-not (Start-RdpConnect $s)) { $x = $s; Remove-Session $x 'switched to a separate window'; Connect-External $v $login $addr }
+    if (-not (Start-RdpConnect $s)) { $x = $s; Remove-Session $x 'switched to a separate window'; if ($login.Auth -eq 'Console') { Open-HvWindow $v } else { Connect-External $v $login $addr } }
 }
 
 function Type-Clipboard($s) {
@@ -1254,7 +1723,19 @@ function Start-RdpConnect($s) {
     $dev = if ($script:ScalePct -ge 200) { 180 } elseif ($script:ScalePct -ge 150) { 140 } else { 100 }
     [void]$s.Ax.SetExtended('DesktopScaleFactor', [uint32]$script:ScalePct)
     [void]$s.Ax.SetExtended('DeviceScaleFactor', [uint32]$dev)
-    if ($s.Login.Auth -eq 'Entra') {
+    if ($s.Login.Auth -eq 'Console') {
+        # Hyper-V's own screen for a VM: port 2179 on this PC, signed in as the current Windows user.
+        # The order matters: the control refuses NegotiateSecurityLayer until CredSSP is on (set above).
+        try {
+            $adv.NegotiateSecurityLayer = $false
+            $adv.AuthenticationServiceClass = 'Microsoft Virtual Console Service'
+            $adv.PCB = $s.Vm.Entry.id
+        } catch { Log ("This PC's Remote Desktop control can't show Hyper-V screens: " + $_.Exception.Message); return $false }
+        [void]$s.Ax.SetExtended('DisableCredentialsDelegation', $true)
+        Try-Do { $adv.AuthenticationLevel = 0 }      # never leaves this PC, and Hyper-V's certificate is self-made
+        Try-Do { $adv.SmartSizing = $true }
+    } elseif ($s.Login.Auth -eq 'Entra') {
+        if ([string]$s.Login.User -like '*@*') { $ocx.UserName = $s.Login.User }
         if (-not $s.Ax.SetExtended('EnableRdsAadAuth', $true)) { Log 'This PC''s Remote Desktop control does not support Entra sign-in inside the app.'; return $false }
     } elseif ($s.Creds) {
         $u = $s.Creds.User
@@ -1266,12 +1747,21 @@ function Start-RdpConnect($s) {
     $s.LastState = 2
     $s.Started = Get-Date
     $s.Status.Text = 'Connecting...'; $s.Re.Visible = $false; $s.Other.Visible = $false
-    try { $ocx.Connect() } catch { Log ("Connect failed: " + $_.Exception.Message); return $false }
+    $s.Busy = $true      # a close asked for during this call waits until it returns, or the control would be freed mid-call
+    try { $ocx.Connect() } catch { Log ("Connect failed: " + $_.Exception.Message); return $false } finally { $s.Busy = $false }
+    if ($s.Closing) { Close-Session $s; return $true }
     Log ("Connecting to {0} ({1})..." -f $s.Name, $s.Addr)
     return $true
 }
 
 function Reconnect-Session($s) {
+    if ($s.Vm.IsLocal) {
+        $now = Get-Entry $s.Vm.id
+        if (-not $now) { Log "$($s.Name) no longer exists."; return }
+        if ($s.Login.Auth -eq 'Console' -and $now.power -eq 'VM running') { [void](Start-RdpConnect $s); return }
+        if ($s.Login.Auth -eq 'Console') { Start-Local $now.Entry $true $false; return }
+        Close-Session $s; Connect-Local $now $false; return      # its address may have changed
+    }
     if ($s.Login.Auth -ne 'Entra' -and (-not $s.Creds -or -not $s.Creds.Password)) {
         $s.Creds = Get-Creds $s.Vm $s.Login
         if (-not $s.Creds) { return }
@@ -1282,6 +1772,7 @@ function Reconnect-Session($s) {
 
 function Close-Session($s) {
     $s.Closing = $true
+    if ($s.Busy) { return }
     if ($s.Pending) { Remove-Session $s 'closed'; return }
     $state = 0; try { $state = $s.Ax.Ocx.Connected } catch { }
     if ($state -ne 0) { try { $s.Ax.Ocx.Disconnect() } catch { Remove-Session $s 'closed' } }
@@ -1292,6 +1783,7 @@ function Remove-Session($s, [string]$why) {
     if (-not $script:Sessions.Contains($s)) { return }
     [void]$script:Sessions.Remove($s)
     Stop-Tunnel $s
+    if ($s.Window) { $s.Window.Close() }
     $ws = $s.Ws
     [void]$ws.Tiles.Remove($s)
     if ($ws.Focused -eq $s) { $ws.Focused = $null }
@@ -1317,7 +1809,7 @@ function Watch-Sessions {
             continue
         }
         if ($s.Pending) { continue }
-        if (-not $s.Ax) { continue }
+        if (-not $s.Ax -or $s.Busy) { continue }
         if ($s.Ax.Sink.FullScreenChanged) { $s.Ax.Sink.FullScreenChanged = $false; if (-not $s.Ax.Sink.InFullScreen) { $s.ResizeAt = (Get-Date).AddMilliseconds(300) } }
         $state = 0; try { $state = [int]$s.Ax.Ocx.Connected } catch { }
         if ($state -eq 1 -and $s.LastState -ne 1) { $s.Status.Text = 'Connected'; Log ("Connected to {0}." -f $s.Name) }
@@ -1335,7 +1827,7 @@ function Watch-Sessions {
         $s.LastState = $state
         if ($s.ResizeAt -and (Get-Date) -gt $s.ResizeAt -and -not $s.Ax.Sink.InFullScreen) {
             $s.ResizeAt = $null
-            if ($state -eq 1) {
+            if ($state -eq 1 -and $s.Login.Auth -ne 'Console') {
                 $w = [Math]::Max(400, $s.Panel.ClientSize.Width) -band -4
                 $h = [Math]::Max(300, $s.Panel.ClientSize.Height) -band -4
                 try { $s.Ax.Ocx.UpdateSessionDisplaySettings([uint32]$w, [uint32]$h, [uint32]$w, [uint32]$h, [uint32]0, [uint32]$script:ScalePct, [uint32]100) }
@@ -1357,8 +1849,8 @@ $script:UpdateWork = {
             return @{ Version = ([string]$j.version -replace '^v', ''); Msi = [string]$j.msi; MsiName = (([string]$j.msi -split '[/?]') | Where-Object { $_ -like '*.msi' } | Select-Object -First 1); Sha = [string]$j.sha256; Notes = [string]$j.notes; Page = [string]$j.page }
         }
         $r = Invoke-RestMethod -Uri "https://api.github.com/repos/$($a.Repo)/releases/latest" -Headers ($h + @{ Accept = 'application/vnd.github+json' }) -UseBasicParsing -TimeoutSec 20
-        $msi = @($r.assets) | Where-Object { $_.name -like '*.msi' } | Select-Object -First 1
-        if (-not $msi) { return @{ Error = "The latest release ($($r.tag_name)) has no MSI attached yet." } }
+        $msi = @($r.assets) | Where-Object { $_.name -like $(if ($a.PerUser) { 'AzureVmDeckUser-*.msi' } else { 'AzureVmDeck-*.msi' }) } | Select-Object -First 1
+        if (-not $msi) { return @{ Error = "The latest release ($($r.tag_name)) has no matching MSI attached yet." } }
         $sha = ''
         $sums = @($r.assets) | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
         if ($sums) {
@@ -1377,7 +1869,7 @@ $script:UpdateWork = {
 function Test-Newer([string]$a, [string]$b) { try { return ([version]$a -gt [version]$b) } catch { return $false } }
 
 function Check-Updates([bool]$manual) {
-    Start-Bg $script:UpdateWork @{ Repo = $script:UpdateRepo; Feed = [string]$script:Prefs.UpdateFeedUrl } {
+    Start-Bg $script:UpdateWork @{ Repo = $script:UpdateRepo; Feed = [string]$script:Prefs.UpdateFeedUrl; PerUser = $script:PerUser } {
         param($r, $c)
         if ($r.Error) { if ($c.Manual) { [System.Windows.Forms.MessageBox]::Show("Couldn't check for updates.`n`n$($r.Error)", 'Azure VM Deck') | Out-Null }; Log ("Update check: " + $r.Error); return }
         if (Test-Newer $r.Version $script:RunVersion) {
@@ -1434,12 +1926,13 @@ function Install-Update {
         }
         Log ("Downloaded {0}{1}. Installing..." -f $r.Path, $(if ($r.Verified) { ' (checksum verified)' } else { '' }))
         $cmd = @"
-try { Start-Process msiexec.exe -ArgumentList '/i "$($r.Path)" /passive /norestart' -Verb RunAs -Wait } catch { }
-`$p = Join-Path `$env:ProgramFiles 'Azure VM Deck\AzureVmDeck.ps1'
+try { Start-Process msiexec.exe -ArgumentList '/i "$($r.Path)" /passive /norestart'$(if (-not $script:PerUser) { ' -Verb RunAs' }) -Wait } catch { }
+`$p = Join-Path `$env:$(if ($script:PerUser) { 'LOCALAPPDATA' } else { 'ProgramFiles' }) '$(if ($script:PerUser) { 'Programs\' })Azure VM Deck\AzureVmDeck.ps1'
 if (Test-Path `$p) { Start-Process powershell.exe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + `$p + '"') }
 "@
         $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
         Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc"
+        $script:NoQuitPrompt = $true      # already confirmed
         $script:Form.Close()
     } $null
 }
@@ -1448,7 +1941,7 @@ function Show-About {
     $f = New-Dialog 'About Azure VM Deck' 440 190
     $l = New-Object System.Windows.Forms.Label; $l.SetBounds(12, 12, 416, 90)
     $src = if ($script:Prefs.UpdateFeedUrl) { $script:Prefs.UpdateFeedUrl } else { "github.com/$($script:UpdateRepo) (releases)" }
-    $l.Text = "Azure VM Deck $script:RunVersion`n`nList, start, stop and connect to Azure VMs.`nUpdates from: $src"
+    $l.Text = "Azure VM Deck $script:RunVersion`n`nAzure VMs, VMs on this PC and other computers.`nUpdates from: $src"
     $chk = New-Object System.Windows.Forms.Button; $chk.Text = 'Check for updates'; $chk.SetBounds(12, 146, 140, 30)
     $gh = New-Object System.Windows.Forms.Button; $gh.Text = 'Open GitHub'; $gh.SetBounds(158, 146, 110, 30)
     $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Close'; $ok.SetBounds(343, 146, 85, 30); $ok.DialogResult = 'Cancel'
@@ -1470,6 +1963,55 @@ function Enter-FullScreen($s) {
     Log ("{0} is full screen. Use the bar at the top of the screen, or press Ctrl+Alt+Break, to come back." -f $s.Name)
 }
 
+# ---------------- A session in its own window (moves there live, without reconnecting) ----------------
+function Show-Session($s) {
+    if ($s.Window) { if ($s.Window.WindowState -eq 'Minimized') { $s.Window.WindowState = 'Normal' }; $s.Window.Activate(); return }
+    $script:Tabs.SelectedTab = $s.Ws.Page
+    if ($s.Ws.Tiles.Count -gt 1 -and $s.Ws.Focused -and $s.Ws.Focused -ne $s) { $s.Ws.Focused = $s; Layout-Workspace $s.Ws }
+}
+function Open-SessionWindow($s) {
+    if ($s.Window) { Show-Session $s; return }
+    $w = New-Object System.Windows.Forms.Form
+    $w.Text = "$($s.Name) - Azure VM Deck"; $w.ClientSize = New-Object System.Drawing.Size(1280, 800); $w.StartPosition = 'CenterScreen'; $w.Icon = $script:Form.Icon; $w.Tag = $s
+    $w.add_FormClosing({ param($sender, $e) Close-SessionWindow $sender.Tag })
+    $hold = New-Object System.Windows.Forms.Panel; $hold.Dock = 'Fill'; $hold.BackColor = [System.Drawing.Color]::Black
+    $l = New-Object System.Windows.Forms.Label; $l.Text = "$($s.Name) is open in its own window."; $l.ForeColor = [System.Drawing.Color]::White; $l.AutoSize = $true; $l.Location = New-Object System.Drawing.Point(16, 16)
+    $b = New-Object System.Windows.Forms.Button; $b.Text = 'Bring it back here'; $b.AutoSize = $true; $b.Location = New-Object System.Drawing.Point(16, 44); $b.BackColor = [System.Drawing.SystemColors]::Control; $b.Tag = $s
+    $b.add_Click({ param($sender, $e) $sender.Tag.Window.Close() })
+    $hold.Controls.AddRange(@($l, $b))
+    $s.Window = $w; $s.Holder = $hold
+    $w.Show()
+    $s.Tile.Controls.Remove($s.Panel); $w.Controls.Add($s.Panel)
+    $s.Tile.Controls.Add($hold); $s.Tile.Controls.SetChildIndex($hold, 0)
+    $s.ResizeAt = (Get-Date).AddMilliseconds(700)
+    Log "$($s.Name) is in its own window. Close the window to put it back in its tab."
+}
+# Puts the session back in its tab. Called while its window closes.
+function Close-SessionWindow($s) {
+    $w = $s.Window; if (-not $w) { return }
+    $s.Window = $null
+    $w.Controls.Remove($s.Panel)
+    $s.Tile.Controls.Remove($s.Holder); $s.Holder.Dispose(); $s.Holder = $null
+    $s.Tile.Controls.Add($s.Panel); $s.Tile.Controls.SetChildIndex($s.Panel, 0)
+    $s.ResizeAt = (Get-Date).AddMilliseconds(700)
+}
+function Send-CtrlAltDel($s) {
+    if ($s.LastState -ne 1) { Log "$($s.Name) isn't connected yet."; return }
+    if ($s.Login.Auth -eq 'Console') { Start-Hv @{ Op = 'cad'; Id = $s.Vm.Entry.id } { param($r, $c) if ($r.Error) { Log ("Could not send Ctrl+Alt+Del: " + $r.Error) } } $null; return }
+    # Remote Desktop turns Ctrl+Alt+End into Ctrl+Alt+Del
+    if ($s.Window) { $s.Window.Activate() }
+    [void]$s.Ax.Focus(); [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 200
+    try { [System.Windows.Forms.SendKeys]::SendWait('^%{END}'); Log "Sent Ctrl+Alt+Del to $($s.Name)." } catch { Log ("Could not send Ctrl+Alt+Del: " + $_.Exception.Message) }
+}
+# Closes the session and connects again, letting the user take another way in
+function Switch-Session($s) {
+    $v = $s.Vm; $console = ($s.Login.Auth -eq 'Console')
+    Close-Session $s
+    if (-not $v.IsLocal) { Connect-OneVm $v $false $true; return }
+    $now = Get-Entry $v.id; if (-not $now) { return }
+    if ($console) { Connect-Local $now $false } else { Open-Console $now $false }
+}
+
 # ---------------- Overview (thumbnails of every open session) ----------------
 function Sync-Overview {
     $script:OverviewFlow.SuspendLayout()
@@ -1481,7 +2023,7 @@ function Sync-Overview {
         if ($s.Thumb) { $pic.Image = $s.Thumb }
         $cap = New-Object System.Windows.Forms.Label; $cap.SetBounds(6, 200, 328, 32); $cap.ForeColor = [System.Drawing.Color]::White; $cap.Text = $s.Name
         $card.Controls.AddRange(@($pic, $cap))
-        foreach ($ctl in @($card, $pic, $cap)) { $ctl.Tag = $s; $ctl.add_Click({ param($sender, $e) $x = $sender.Tag; $script:Tabs.SelectedTab = $x.Ws.Page; if ($x.Ws.Tiles.Count -gt 1) { $x.Ws.Focused = $x; Layout-Workspace $x.Ws } }) }
+        foreach ($ctl in @($card, $pic, $cap)) { $ctl.Tag = $s; $ctl.add_Click({ param($sender, $e) $x = $sender.Tag; if (-not $x.Window -and $x.Ws.Tiles.Count -gt 1) { $x.Ws.Focused = $x; Layout-Workspace $x.Ws }; Show-Session $x }) }
         $s.Card = @{ Pic = $pic; Cap = $cap }
         $script:OverviewFlow.Controls.Add($card)
     }
@@ -1503,7 +2045,7 @@ function Update-Thumbnails {
     $overviewOpen = ($script:Tabs.SelectedTab -eq $script:OverviewPage)
     foreach ($s in @($script:Sessions)) {
         if (-not $s.Ax -or $s.LastState -ne 1) { if ($s.Card) { $s.Card.Cap.Text = "$($s.Name) - $($s.Status.Text)" }; continue }
-        $shown = ($script:Tabs.SelectedTab -eq $s.Ws.Page) -and $s.Tile.Visible -and $script:Form.WindowState -ne 'Minimized'
+        $shown = -not $s.Window -and ($script:Tabs.SelectedTab -eq $s.Ws.Page) -and $s.Tile.Visible -and $script:Form.WindowState -ne 'Minimized'
         $big = $null
         try {
             if ($shown) {
@@ -1530,6 +2072,7 @@ Load-Settings
 Load-Favs
 Load-Prefs
 Load-Computers
+Load-Locals
 $script:Form = New-Object System.Windows.Forms.Form
 $script:Form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
 $script:Form.AutoScaleMode = 'Dpi'
@@ -1548,6 +2091,7 @@ $script:RefreshBtn = New-Btn 'Refresh' 80 { Refresh-Vms }
 [void](New-Btn 'Stop (deallocate)' 120 { Invoke-VmAction 'deallocate' 'Stop' })
 [void](New-Btn 'Restart' 70 { Invoke-VmAction 'restart' 'Restart' })
 [void](New-Btn 'Connection settings...' 120 { Show-LoginSettings })
+[void](New-Btn 'New VM...' 90 { New-LocalVm })
 [void](New-Btn 'Add computer...' 110 { Edit-Computer $null })
 $script:UpdateBtn = New-Btn 'Update available' 130 { Show-UpdateDialog }
 $script:UpdateBtn.BackColor = [System.Drawing.Color]::Gold; $script:UpdateBtn.Visible = $false
@@ -1587,6 +2131,7 @@ $g.add_CellDoubleClick({ param($sender, $e) if ($e.RowIndex -ge 0 -and $e.Column
 $g.add_CellClick({ param($sender, $e)
     if ($e.RowIndex -ge 0 -and $e.ColumnIndex -eq 0) { Toggle-Fav ([string]$sender.Rows[$e.RowIndex].Tag); Fill-Grid }
 })
+$g.add_KeyDown({ param($sender, $e) if ($e.KeyCode -eq 'Return' -and -not $e.Control) { $e.Handled = $true; Connect-Vm } })
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 [void]$menu.Items.Add('Connect', $null, { Connect-Vm })
 [void]$menu.Items.Add('Connect in a separate window', $null, { Connect-VmSeparate })
@@ -1594,14 +2139,24 @@ $menu = New-Object System.Windows.Forms.ContextMenuStrip
 [void]$menu.Items.Add('Start', $null, { Invoke-VmAction 'start' 'Start' })
 [void]$menu.Items.Add('Stop (deallocate)', $null, { Invoke-VmAction 'deallocate' 'Stop' })
 [void]$menu.Items.Add('Restart', $null, { Invoke-VmAction 'restart' 'Restart' })
+$miScreen = $menu.Items.Add("Open the VM's own screen", $null, { foreach ($v in @(Get-SelectedVms | Where-Object { $_.IsLocal })) { if ($v.power -eq 'VM running') { Open-Console $v $false } else { Log "$($v.name) isn't running." } } })
+$miOff = $menu.Items.Add('Force off', $null, { Invoke-LocalPower 'off' @(Get-SelectedVms | Where-Object { $_.IsLocal }) })
+$miDel = $menu.Items.Add('Delete VM...', $null, { Remove-LocalVms })
 [void]$menu.Items.Add('Connection settings...', $null, { Show-LoginSettings })
-[void]$menu.Items.Add('Remove computer', $null, { Remove-Computers })
+[void]$menu.Items.Add('Forget saved password', $null, { $sel = @(Get-SelectedVms); foreach ($v in $sel) { Remove-Cred $v.id.ToLower() }; if ($sel.Count) { Log ("Saved password removed for " + (($sel | ForEach-Object { $_.name }) -join ', ') + '.') } })
+$miRem = $menu.Items.Add('Remove computer', $null, { Remove-Computers })
 [void]$menu.Items.Add('Add / remove favorite', $null, { foreach ($v in @(Get-SelectedVms)) { Toggle-Fav $v.id.ToLower() }; Fill-Grid })
+$menu.add_Opening({
+    $sel = @(Get-SelectedVms); $mine = [bool]@($sel | Where-Object { $_.IsLocal }).Count
+    $miScreen.Visible = $mine; $miOff.Visible = $mine; $miDel.Visible = $mine
+    $miRem.Visible = [bool]@($sel | Where-Object { $_.IsOther }).Count
+})
 $g.ContextMenuStrip = $menu
 $g.add_CellMouseDown({ param($sender, $e)
     if ($e.Button -eq 'Right' -and $e.RowIndex -ge 0 -and -not $sender.Rows[$e.RowIndex].Selected) { $sender.ClearSelection(); $sender.Rows[$e.RowIndex].Selected = $true }
 })
-$vmPage.Controls.Add($g)
+$script:EmptyLabel = New-Object System.Windows.Forms.Label; $script:EmptyLabel.Dock = 'Bottom'; $script:EmptyLabel.Height = 60; $script:EmptyLabel.TextAlign = 'MiddleCenter'; $script:EmptyLabel.BackColor = [System.Drawing.Color]::White; $script:EmptyLabel.ForeColor = [System.Drawing.Color]::DimGray; $script:EmptyLabel.Visible = $false
+$vmPage.Controls.Add($g); $vmPage.Controls.Add($script:EmptyLabel)
 
 $script:LogBox = New-Object System.Windows.Forms.TextBox
 $script:LogBox.Multiline = $true; $script:LogBox.ReadOnly = $true; $script:LogBox.ScrollBars = 'Vertical'; $script:LogBox.Dock = 'Fill'
@@ -1615,6 +2170,16 @@ $script:CountLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
 [void]$statusStrip.Items.Add($script:StatusLabel); [void]$statusStrip.Items.Add($script:CountLabel)
 
 $script:Form.Controls.Add($script:Tabs); $script:Form.Controls.Add($tool); $script:Form.Controls.Add($statusStrip)
+
+# Shortcuts, only while the VM list is showing so they never take keys away from a session
+$script:Form.KeyPreview = $true
+$script:Form.add_KeyDown({ param($sender, $e)
+    if ($script:Tabs.SelectedTab -ne $vmPage) { return }
+    $act = if ($e.KeyCode -eq 'F5' -or ($e.Control -and $e.KeyCode -eq 'R')) { { Refresh-Vms } }
+           elseif ($e.Control -and $e.Shift -and $e.KeyCode -eq 'N') { { Edit-Computer $null } }
+           elseif ($e.Control -and $e.KeyCode -eq 'N') { { New-LocalVm } }
+    if ($act) { $e.Handled = $true; $e.SuppressKeyPress = $true; & $act }
+})
 
 # Background job pump + session watcher
 $pump = New-Object System.Windows.Forms.Timer; $pump.Interval = 300
@@ -1631,6 +2196,8 @@ $pump.add_Tick({
     }
     Watch-Sessions
     Watch-AutoConnect
+    Watch-Locals
+    Watch-HvSetup
     foreach ($x in @($script:ExtProcs)) {
         if ($x.Proc.HasExited) {
             [void]$script:ExtProcs.Remove($x)
@@ -1647,6 +2214,8 @@ $auto.add_Tick({ if ((Get-Date) -lt $script:FastUntil -and -not $script:Loading)
 $script:Form.add_Shown({
     $pump.Start(); $auto.Start(); $thumbs.Start()
     Sync-Overview
+    Fill-Grid
+    if ($script:LocalLoadErr) { Log $script:LocalLoadErr }
     Check-Updates $false
     if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
         $a = [System.Windows.Forms.MessageBox]::Show("The Azure CLI isn't installed. Install it now? (Windows asks for admin rights.)`n`nReopen Azure VM Deck when it finishes.", 'Azure VM Deck', 'YesNo', 'Question')
@@ -1656,7 +2225,15 @@ $script:Form.add_Shown({
     }
     Refresh-Vms
 })
-$script:Form.add_FormClosing({
+$script:Form.add_FormClosing({ param($sender, $e)
+    if (-not $script:NoQuitPrompt -and $e.CloseReason -eq 'UserClosing') {
+        $n = @($script:Sessions | Where-Object { $_.LastState -eq 1 }).Count
+        $on = @($script:Locals.Values | Where-Object { $_.power -eq 'VM running' }).Count
+        $why = @()
+        if ($n) { $why += "This disconnects $n open session(s). The VMs keep running." }
+        if ($on) { $why += "$on VM(s) on this PC keep running in the background, using memory. Shut them down first if you don't want that." }
+        if ($why.Count -and [System.Windows.Forms.MessageBox]::Show("Quit Azure VM Deck?`n`n" + ($why -join "`n`n"), 'Azure VM Deck', 'OKCancel', 'Question') -ne 'OK') { $e.Cancel = $true; return }
+    }
     foreach ($s in @($script:Sessions)) { $s.Closing = $true; try { if ($s.Ax.Ocx.Connected -ne 0) { $s.Ax.Ocx.Disconnect() } } catch { }; Stop-Tunnel $s }
     $pump.Stop(); $auto.Stop(); $thumbs.Stop()
 })
