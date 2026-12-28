@@ -1,4 +1,4 @@
-name: Build MSI
+name: Build Windows installer
 
 on:
   push:
@@ -25,26 +25,26 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             v="${GITHUB_REF#refs/tags/v}"
           else
-            v="$(grep -oP 'Version="\K[0-9.]+' installer/AzureVmDeck.wxs | head -1)"
+            v="$(grep -oP 'Version="\K[0-9.]+' windows/VMDeck.wxs | head -1)"
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - name: Stamp the version
         run: |
           v="${{ steps.ver.outputs.version }}"
-          sed -i -E "s/(<Product [^>]*Version=\")[0-9.]+/\1$v/" installer/AzureVmDeck.wxs
-          sed -i -E "s/^\\\$script:Version = '[0-9.]+'/\$script:Version = '$v'/" src/AzureVmDeck.ps1
+          sed -i -E "s/(<Product [^>]*Version=\")[0-9.]+/\1$v/" windows/VMDeck.wxs
+          sed -i -E "s/^\\\$script:Version = '[0-9.]+'/\$script:Version = '$v'/" windows/VMDeck.ps1
 
       - name: Build the MSI
         run: |
           mkdir -p dist
-          wixl -a x64 -o "dist/AzureVmDeck-${{ steps.ver.outputs.version }}.msi" installer/AzureVmDeck.wxs
-          msiinfo export "dist/AzureVmDeck-${{ steps.ver.outputs.version }}.msi" Property | grep ProductVersion
+          wixl -a x64 -o "dist/VM-Deck-Windows.msi" windows/VMDeck.wxs
+          msiinfo export "dist/VM-Deck-Windows.msi" Property | grep ProductVersion
           (cd dist && sha256sum *.msi > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: AzureVmDeck-${{ steps.ver.outputs.version }}
+          name: VM-Deck-Windows-${{ steps.ver.outputs.version }}
           path: dist/*
 
       - name: Publish a release (tags only)
@@ -52,4 +52,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
+          name: VM Deck ${{ steps.ver.outputs.version }} for Windows
+          body_path: windows/release-notes.md

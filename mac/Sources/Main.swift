@@ -19,7 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ n: Notification) { MainActor.assumeIsolated { Self.model.sessions.forEach { $0.shutdown() }; Self.model.cancelSignIn() } }
 }
 
-@main struct AzureVMDeckApp: App {
+@main struct VMDeckApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var app = AppDelegate.model
     var body: some Scene {

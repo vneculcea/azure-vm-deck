@@ -30,7 +30,7 @@ enum Sheet: Identifiable {
 
 @MainActor final class AppModel: ObservableObject {
     static let version = "2.0.0"
-    static let repo = "vneculcea/azure-vm-deck"
+    static let repo = "vneculcea/vm-deck"
 
     @Published var vms: [VM] = []
     @Published var computers: [Computer] = Store.load("computers.json", [])

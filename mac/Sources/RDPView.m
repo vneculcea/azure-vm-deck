@@ -362,7 +362,7 @@ static void global_uninit(void) {}
     if (c.username.length) STR(FreeRDP_Username, c.username.UTF8String);
     if (c.domain.length) STR(FreeRDP_Domain, c.domain.UTF8String);
     if (c.password) STR(FreeRDP_Password, c.password.UTF8String);
-    STR(FreeRDP_ClientHostname, "AzureVmDeck");
+    STR(FreeRDP_ClientHostname, "VMDeck");
     U32(FreeRDP_DesktopWidth, w); U32(FreeRDP_DesktopHeight, h); U32(FreeRDP_ColorDepth, 32);
     U32(FreeRDP_DesktopScaleFactor, pct); U32(FreeRDP_DeviceScaleFactor, pct >= 200 ? 180 : pct >= 150 ? 140 : 100);
     BOO(FreeRDP_SoftwareGdi, TRUE);
