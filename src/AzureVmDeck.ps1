@@ -1,11 +1,11 @@
-﻿# Azure VM Deck - list, start, stop, restart and connect to Azure VMs (uses Azure CLI)
+﻿# VM Deck - Azure VMs (through the Azure CLI), VMs on this PC (Hyper-V) and other computers
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $script:Version = '2.0.0'
 trap {
     try { Add-Content -Path (Join-Path $env:LOCALAPPDATA 'AzureVmDeck\error.log') -Value ("{0}  {1}" -f (Get-Date), $_) } catch { }
-    [System.Windows.Forms.MessageBox]::Show("Azure VM Deck hit an error:`n`n$_", 'Azure VM Deck', 'OK', 'Error') | Out-Null
+    [System.Windows.Forms.MessageBox]::Show("VM Deck hit an error:`n`n$_", 'VM Deck', 'OK', 'Error') | Out-Null
     continue
 }
 
@@ -118,6 +118,7 @@ public class DeckRdpHost : AxHost {
 [void][DeckNative]::SetProcessDPIAware()
 
 # ---------------- State ----------------
+# The folder keeps its old name, so settings and saved passwords from Azure VM Deck 1.x carry over
 $script:AppDir   = Join-Path $env:LOCALAPPDATA 'AzureVmDeck'
 $script:RdpDir   = Join-Path $script:AppDir 'rdp'
 $script:SetPath  = Join-Path $script:AppDir 'settings.json'
@@ -144,11 +145,11 @@ $script:LocalPolling = $false
 $script:LocalNext = [datetime]::MinValue
 $script:LocalErr = ''
 $script:LocalLoadErr = ''
+$script:LocalStamp = 0
 $script:HvSetup = $null
 $script:PendingState = @{}
 $script:NoQuitPrompt = $false
 $script:UpdateRepo = 'vneculcea/azure-vm-deck'
-$script:PerUser = [bool]($PSCommandPath -and $PSCommandPath.StartsWith((Join-Path $env:LOCALAPPDATA 'Programs\'), [StringComparison]::OrdinalIgnoreCase))
 $script:RunVersion = if ($env:AZVMDECK_FAKE_VERSION) { $env:AZVMDECK_FAKE_VERSION } else { $script:Version }
 $script:PrefPath = Join-Path $script:AppDir 'prefs.json'
 $script:Prefs = @{ HideBastionWindowNotice = $false; UpdateFeedUrl = ''; SkipVersion = '' }
@@ -295,7 +296,7 @@ function Edit-Computer($e) {
         if ($f.ShowDialog($script:Form) -ne 'OK') { return }
         $port = 0
         if (-not $tn.Text.Trim() -or -not $ta.Text.Trim() -or -not [int]::TryParse($tp.Text.Trim(), [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
-            [System.Windows.Forms.MessageBox]::Show('Enter a name, an address and a port between 1 and 65535.', 'Azure VM Deck') | Out-Null; continue
+            [System.Windows.Forms.MessageBox]::Show('Enter a name, an address and a port between 1 and 65535.', 'VM Deck') | Out-Null; continue
         }
         break
     }
@@ -309,7 +310,7 @@ function Edit-Computer($e) {
 function Remove-Computers {
     $sel = @(Get-SelectedVms | Where-Object { $_.IsOther })
     if ($sel.Count -eq 0) { Log 'Select a computer under Other computers first.'; return }
-    if ([System.Windows.Forms.MessageBox]::Show("Remove $(($sel | ForEach-Object { $_.name }) -join ', ') from Other computers?", 'Azure VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
+    if ([System.Windows.Forms.MessageBox]::Show("Remove $(($sel | ForEach-Object { $_.name }) -join ', ') from Other computers?", 'VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
     foreach ($x in $sel) { [void]$script:Computers.Remove($x.Entry); Remove-Cred $x.id.ToLower() }
     Save-Computers; Fill-Grid
 }
@@ -328,7 +329,7 @@ function Start-Vnc($v) {
     $e = $v.Entry
     $viewer = Find-VncViewer
     if (-not $viewer) {
-        if ([System.Windows.Forms.MessageBox]::Show("Connecting to $($v.name) needs a VNC viewer. Install RealVNC Viewer (free) now? Windows may ask for admin rights.`n`nConnect again once it finishes.", 'Azure VM Deck', 'YesNo', 'Question') -eq 'Yes') {
+        if ([System.Windows.Forms.MessageBox]::Show("Connecting to $($v.name) needs a VNC viewer. Install RealVNC Viewer (free) now? Windows may ask for admin rights.`n`nConnect again once it finishes.", 'VM Deck', 'YesNo', 'Question') -eq 'Yes') {
             Start-Process powershell.exe -ArgumentList '-NoProfile -Command winget install --exact --id RealVNC.VNCViewer --accept-source-agreements --accept-package-agreements; Read-Host Done - press Enter to close'
         }
         return
@@ -423,7 +424,8 @@ $script:HvWork = {
                         $src = Join-Path $a.Dir 'setup'; New-Item -ItemType Directory -Path $src | Out-Null
                         [IO.File]::WriteAllText((Join-Path $src 'Autounattend.xml'), $a.Answer, (New-Object Text.UTF8Encoding($false)))
                         $iso = Join-Path $a.Dir 'setup.iso'
-                        [DeckIso]::Create($src, $iso, 'VMDECK')
+                        # Windows' disc-image component can refuse for a moment while another program uses it
+                        for ($try = 1; ; $try++) { try { [DeckIso]::Create($src, $iso, 'VMDECK'); break } catch { if ($try -ge 6) { throw }; Start-Sleep -Milliseconds (300 * $try) } }
                         Remove-Item $src -Recurse -Force
                         Add-VMDvdDrive -VM $vm -Path $iso
                     }
@@ -507,13 +509,13 @@ function Assert-HyperV {
     if ($script:HvSetup) { Log 'Hyper-V is still being set up.'; return $false }
     $edition = ''; try { $edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID } catch { }
     if ($st -eq 'off' -and $edition -like 'Core*') {
-        [System.Windows.Forms.MessageBox]::Show("VMs on this PC need Hyper-V, which Windows Home doesn't include. It comes with Windows Pro, Enterprise and Education.", 'Azure VM Deck') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("VMs on this PC need Hyper-V, which Windows Home doesn't include. It comes with Windows Pro, Enterprise and Education.", 'VM Deck') | Out-Null
         return $false
     }
     $who = [Security.Principal.WindowsIdentity]::GetCurrent()
     $msg = if ($st -eq 'off') { "VMs on this PC run on Hyper-V, which is part of Windows but isn't turned on.`n`nTurn it on now? This also adds $($who.Name) to the 'Hyper-V Administrators' group, which gives full control of every Hyper-V VM on this PC. Windows asks for admin rights, and the PC has to restart afterwards (you choose when)." }
            else { "Your account isn't allowed to use Hyper-V on this PC.`n`nAdd $($who.Name) to the 'Hyper-V Administrators' group now? It gives full control of every Hyper-V VM on this PC. Windows asks for admin rights, and you have to sign out and back in afterwards." }
-    if ([System.Windows.Forms.MessageBox]::Show($msg, 'Azure VM Deck', 'YesNo', 'Question') -ne 'Yes') { return $false }
+    if ([System.Windows.Forms.MessageBox]::Show($msg, 'VM Deck', 'YesNo', 'Question') -ne 'Yes') { return $false }
     $cmd = @"
 `$ErrorActionPreference = 'Stop'
 try {
@@ -542,7 +544,7 @@ function Watch-HvSetup {
         2 { "Hyper-V is turned on, but your account couldn't be added to the 'Hyper-V Administrators' group. Ask your administrator to add it, then restart this PC." }
         default { "Hyper-V couldn't be set up. Your organization may block it, or virtualization may be turned off in the PC's firmware (BIOS/UEFI)." }
     }
-    Log $m; [System.Windows.Forms.MessageBox]::Show($m, 'Azure VM Deck') | Out-Null
+    Log $m; [System.Windows.Forms.MessageBox]::Show($m, 'VM Deck') | Out-Null
 }
 
 function Watch-Locals {
@@ -553,6 +555,7 @@ function Watch-Locals {
     Start-Hv @{ Op = 'state'; Ids = @($script:LocalList | ForEach-Object { $_.id }) } {
         param($r, $c)
         $script:LocalPolling = $false
+        if ($c -ne $script:LocalStamp) { $script:LocalNext = [datetime]::MinValue; return }      # a VM was started or stopped meanwhile, so this answer is out of date
         if ($r.Error) { if ($script:LocalErr -ne $r.Error) { $script:LocalErr = $r.Error; Log ("Could not read the VMs on this PC: " + $r.Error) }; return }
         $script:LocalErr = ''
         $changed = $false
@@ -560,9 +563,9 @@ function Watch-Locals {
             if ([string]$script:LocalState[$id] -ne $r.States[$id]) { $script:LocalState[$id] = $r.States[$id]; $script:PendingState.Remove("local:$id".ToLower()); $changed = $true }
         }
         if ($changed) { Build-Locals; Fill-Grid }
-    } $null
+    } $script:LocalStamp
 }
-function Set-LocalState($e, [string]$state) { $script:LocalState[$e.id] = $state; $script:PendingState.Remove("local:$($e.id)".ToLower()); Build-Locals; Fill-Grid }
+function Set-LocalState($e, [string]$state) { $script:LocalStamp++; $script:LocalState[$e.id] = $state; $script:PendingState.Remove("local:$($e.id)".ToLower()); Build-Locals; Fill-Grid }
 function Set-Pending([string]$key, [string]$text) {
     if ($text) { $script:PendingState[$key] = @{ Text = $text; Until = (Get-Date).AddMinutes(10) } } else { $script:PendingState.Remove($key) }
     Fill-Grid
@@ -649,14 +652,14 @@ function New-LocalVm {
                    elseif ($iso -notlike '*.iso' -or -not (Test-Path -LiteralPath $iso -PathType Leaf)) { 'Choose the installer image (ISO) to install from.' }
                    elseif (Test-WrongChip $iso) { if ($arm) { 'That image is for Intel and AMD PCs. This PC needs the ARM64 version.' } else { 'That image is for ARM PCs. This PC needs the x64 version.' } }
         if (-not $problem) { break }
-        [System.Windows.Forms.MessageBox]::Show($problem, 'Azure VM Deck') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($problem, 'VM Deck') | Out-Null
     }
     $e = [pscustomobject]@{ id = ''; name = $name; windows = ($cs.SelectedIndex -eq 0); iso = $iso; cpu = [int]$nc.Value; memoryGB = [int]$nm.Value; diskGB = [int]$nd.Value
                             dir = (Join-Path $script:AppDir ('vms\' + [guid]::NewGuid().ToString('N').Substring(0, 8))) }
     Log "Creating $name on this PC..."
     Start-Hv @{ Op = 'create'; Name = $name; Windows = $e.windows; Iso = $iso; Cpu = $e.cpu; MemoryGB = $e.memoryGB; DiskGB = $e.diskGB; Dir = $e.dir; Answer = (Get-SetupAnswer) } {
         param($r, $c)
-        if ($r.Error) { Log ("Could not create {0}: {1}" -f $c.E.name, $r.Error); [System.Windows.Forms.MessageBox]::Show("Could not create $($c.E.name).`n`n$($r.Error)", 'Azure VM Deck', 'OK', 'Warning') | Out-Null; return }
+        if ($r.Error) { Log ("Could not create {0}: {1}" -f $c.E.name, $r.Error); [System.Windows.Forms.MessageBox]::Show("Could not create $($c.E.name).`n`n$($r.Error)", 'VM Deck', 'OK', 'Warning') | Out-Null; return }
         $c.E.id = $r.Id
         $script:LocalState[$r.Id] = 'Off'
         [void]$script:LocalList.Add($c.E); Save-Locals; Fill-Grid
@@ -672,7 +675,7 @@ function Start-Local($e, [bool]$open, [bool]$separate) {
     Set-Pending $key 'starting'; Log "Starting $($e.name)..."
     Start-Hv @{ Op = 'start'; Id = $e.id; Dir = $e.dir } {
         param($r, $c)
-        if ($r.Error) { Set-Pending $c.Key ''; Log ("{0}: {1}" -f $c.E.name, $r.Error); [System.Windows.Forms.MessageBox]::Show("Could not start $($c.E.name).`n`n$($r.Error)", 'Azure VM Deck', 'OK', 'Warning') | Out-Null; return }
+        if ($r.Error) { Set-Pending $c.Key ''; Log ("{0}: {1}" -f $c.E.name, $r.Error); [System.Windows.Forms.MessageBox]::Show("Could not start $($c.E.name).`n`n$($r.Error)", 'VM Deck', 'OK', 'Warning') | Out-Null; return }
         Set-LocalState $c.E 'Running'
         $installing = $r.Blank -and $c.E.iso
         Log ("{0} is running.{1}" -f $c.E.name, $(if ($installing) { ' Follow the installer on its screen.' } else { '' }))
@@ -692,7 +695,7 @@ function Invoke-LocalPower([string]$verb, $list) {
     if ($on.Count -eq 0) { Log "$label only applies to running VMs."; return }
     $names = ($on | ForEach-Object { $_.name }) -join ', '
     $warn = switch ($verb) { 'restart' { 'This is an immediate restart. Unsaved work in the VM is lost.' } 'off' { 'This is like pulling the plug. Unsaved work in the VM is lost.' } default { 'Open sessions to it end, and apps in the VM are closed even if they have unsaved work.' } }
-    if ([System.Windows.Forms.MessageBox]::Show("${label}: $names ?`n`n$warn", 'Azure VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
+    if ([System.Windows.Forms.MessageBox]::Show("${label}: $names ?`n`n$warn", 'VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
     foreach ($v in $on) {
         Set-Pending $v.id $(switch ($verb) { 'restart' { 'restarting' } 'off' { 'turning off' } default { 'shutting down' } })
         Log "$label $($v.name)..."
@@ -709,9 +712,9 @@ function Remove-LocalVms {
     $sel = @(Get-SelectedVms | Where-Object { $_.IsLocal })
     if ($sel.Count -eq 0) { Log 'Select a VM on this PC first.'; return }
     if (-not (Assert-HyperV)) { return }
-    if (@($sel | Where-Object { $_.power -notin @('VM stopped', 'VM missing') }).Count) { [System.Windows.Forms.MessageBox]::Show('Shut down the VM before deleting it.', 'Azure VM Deck') | Out-Null; return }
+    if (@($sel | Where-Object { $_.power -notin @('VM stopped', 'VM missing') }).Count) { [System.Windows.Forms.MessageBox]::Show('Shut down the VM before deleting it.', 'VM Deck') | Out-Null; return }
     $names = ($sel | ForEach-Object { $_.name }) -join ', '
-    if ([System.Windows.Forms.MessageBox]::Show("Delete $names ?`n`nThe VM is removed from Hyper-V and its files, including its disk, move to the Recycle Bin. If they are too large for the Recycle Bin, Windows asks before deleting them for good.", 'Azure VM Deck', 'OKCancel', 'Warning', 'Button2') -ne 'OK') { return }
+    if ([System.Windows.Forms.MessageBox]::Show("Delete $names ?`n`nThe VM is removed from Hyper-V and its files, including its disk, move to the Recycle Bin. If they are too large for the Recycle Bin, Windows asks before deleting them for good.", 'VM Deck', 'OKCancel', 'Warning', 'Button2') -ne 'OK') { return }
     foreach ($v in $sel) {
         foreach ($s in @($script:Sessions | Where-Object { $_.Vm.id -eq $v.id })) { Close-Session $s }
         Start-Hv @{ Op = 'delete'; Id = $v.Entry.id } {
@@ -789,8 +792,8 @@ function Show-SshPrompt($v, $login, [bool]$allowEntra) {
     while ($true) {
         if ($f.ShowDialog($script:Form) -ne 'OK') { return $null }
         $auth = if ($r2.Checked) { 'Key' } elseif ($r3.Checked) { 'Entra' } else { 'Password' }
-        if ($auth -ne 'Entra' -and -not $tu.Text.Trim()) { [System.Windows.Forms.MessageBox]::Show('Enter the username to sign in with.', 'Azure VM Deck') | Out-Null; continue }
-        if ($auth -eq 'Key' -and -not (Test-Path $tk.Text.Trim())) { [System.Windows.Forms.MessageBox]::Show('Choose an SSH key file that exists.', 'Azure VM Deck') | Out-Null; continue }
+        if ($auth -ne 'Entra' -and -not $tu.Text.Trim()) { [System.Windows.Forms.MessageBox]::Show('Enter the username to sign in with.', 'VM Deck') | Out-Null; continue }
+        if ($auth -eq 'Key' -and -not (Test-Path $tk.Text.Trim())) { [System.Windows.Forms.MessageBox]::Show('Choose an SSH key file that exists.', 'VM Deck') | Out-Null; continue }
         return @{ User = $tu.Text.Trim(); SshAuth = $auth; KeyFile = $tk.Text.Trim(); Remember = $cr.Checked }
     }
 }
@@ -958,7 +961,7 @@ function Invoke-VmAction([string]$verb, [string]$label, $list) {
     if ($verb -ne 'start') {
         $names = ($vms | ForEach-Object { $_.name }) -join ', '
         $msg = "$label`: $names ?`n`nAny open remote sessions to these VMs will end."
-        if ([System.Windows.Forms.MessageBox]::Show($msg, 'Azure VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
+        if ([System.Windows.Forms.MessageBox]::Show($msg, 'VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
     }
     foreach ($v in $vms) {
         Log ("{0} {1}..." -f $label, $v.name)
@@ -1022,7 +1025,7 @@ function Show-LoginSettings {
             [void]$cbn.Items.Add(("{0}  [{1}]{2}" -f $b.name, $b.rg, $tag)); [void]$bList.Add($b.id)
         }
         $cbn.SelectedIndex = 0
-        if (@($r.All).Count -eq 0) { [System.Windows.Forms.MessageBox]::Show('No Azure Bastion hosts were found in the subscriptions you can access.', 'Azure VM Deck') | Out-Null }
+        if (@($r.All).Count -eq 0) { [System.Windows.Forms.MessageBox]::Show('No Azure Bastion hosts were found in the subscriptions you can access.', 'VM Deck') | Out-Null }
     })
     $l6 = New-Object System.Windows.Forms.Label; $l6.Text = 'SSH sign-in:'; $l6.SetBounds(12, 200, 115, 20)
     $csh = New-Object System.Windows.Forms.ComboBox; $csh.DropDownStyle = 'DropDownList'; $csh.SetBounds(130, 196, 150, 24)
@@ -1068,7 +1071,7 @@ function Start-AzLogin([string]$tenant, [bool]$useCode) {
     $c = if ($useCode) { '--use-device-code' } else { '' }
     $hint = if ($useCode) { 'Open the link below, enter the code, and sign in with your Azure account.' } else { 'A sign-in window or browser tab opens. Sign in with your Azure account.' }
     $cmd = @"
-`$Host.UI.RawUI.WindowTitle = 'Azure VM Deck - sign in'
+`$Host.UI.RawUI.WindowTitle = 'VM Deck - sign in'
 Write-Host '$hint' -ForegroundColor Yellow
 az config set core.login_experience_v2=off -o none 2>`$null
 az login $c $t --allow-no-subscriptions -o none
@@ -1349,7 +1352,7 @@ function Connect-OneVm($v, [bool]$separate, [bool]$forceAsk) {
     if ($v.IsOther) { Connect-Other $v $separate; return }
     if ($v.IsLocal) { Connect-Local $v $separate; return }
     if ($v.power -ne 'VM running') {
-        $ans = [System.Windows.Forms.MessageBox]::Show("$($v.name) is $($v.power -replace '^VM ','').`n`nStart it now? Azure VM Deck will connect automatically when it's ready.", 'Azure VM Deck', 'YesNo', 'Question')
+        $ans = [System.Windows.Forms.MessageBox]::Show("$($v.name) is $($v.power -replace '^VM ','').`n`nStart it now? VM Deck will connect automatically when it's ready.", 'VM Deck', 'YesNo', 'Question')
         if ($ans -eq 'Yes') { Start-AndConnect $v $separate }
         return
     }
@@ -1378,9 +1381,9 @@ function Select-Route($v, $login, $r, [bool]$separate) {
     [void]$opts.Add(@{ Key = 'Private'; Name = 'Private IP'; Ok = [bool]$r.Private; Note = $(if (-not $v.priv) { 'No private IP found.' } elseif ($r.Private) { "Directly to $($v.priv) (you're on the VM's network or a VPN)." } else { "$($v.priv) isn't reachable from this network (needs a VPN)." }) })
     $ok = @($opts | Where-Object { $_.Ok })
     if ($ok.Count -eq 0) {
-        $msg = "Azure VM Deck couldn't find a way to reach $($v.name):`n`n" + (($opts | ForEach-Object { "- $($_.Name): $($_.Note)" }) -join "`n")
+        $msg = "VM Deck couldn't find a way to reach $($v.name):`n`n" + (($opts | ForEach-Object { "- $($_.Name): $($_.Note)" }) -join "`n")
         Log ("{0}: no way to connect was found." -f $v.name)
-        [System.Windows.Forms.MessageBox]::Show($msg, 'Azure VM Deck', 'OK', 'Warning') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($msg, 'VM Deck', 'OK', 'Warning') | Out-Null
         return
     }
     if ($ok.Count -eq 1) {
@@ -1460,7 +1463,7 @@ function Connect-Route($v, $login, [string]$route, [bool]$separate) {
     if ($route -eq 'Bastion') {
         Find-Bastion $v $login {
             param($r, $c)
-            if (-not $r.Bastion) { Log ("{0}: {1}" -f $c.Vm.name, $r.Error); [System.Windows.Forms.MessageBox]::Show($r.Error, 'Azure VM Deck') | Out-Null; return }
+            if (-not $r.Bastion) { Log ("{0}: {1}" -f $c.Vm.name, $r.Error); [System.Windows.Forms.MessageBox]::Show($r.Error, 'VM Deck') | Out-Null; return }
             $b = $r.Bastion
             if ($c.Login.Auth -eq 'SSH') { $lg = Ensure-SshLogin $c.Vm $c.Login $false; if ($lg) { Start-BastionSsh $c.Vm $b $lg }; return }
             if ($c.Login.Auth -eq 'Entra' -or $c.Separate -or -not $c.Clsid) { Start-BastionExternal $c.Vm $b ($c.Login.Auth -eq 'Entra'); return }
@@ -1691,7 +1694,7 @@ function Open-Session($v, $login, [string]$addr, $creds, [string]$clsid, $bastio
 function Type-Clipboard($s) {
     $t = [System.Windows.Forms.Clipboard]::GetText()
     if (-not $t) { Log 'The clipboard has no text to type.'; return }
-    if ($t.Length -gt 2000 -and [System.Windows.Forms.MessageBox]::Show("The clipboard holds $($t.Length) characters. Type them all into $($s.Name)?", 'Azure VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
+    if ($t.Length -gt 2000 -and [System.Windows.Forms.MessageBox]::Show("The clipboard holds $($t.Length) characters. Type them all into $($s.Name)?", 'VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
     $keys = (($t -replace "`r`n", "`n").ToCharArray() | ForEach-Object {
         $ch = [string]$_
         if ($ch -eq "`n") { '{ENTER}' } elseif ($ch -eq "`t") { '{TAB}' } elseif ('+^%~(){}[]'.Contains($ch)) { '{' + $ch + '}' } else { $ch }
@@ -1849,8 +1852,8 @@ $script:UpdateWork = {
             return @{ Version = ([string]$j.version -replace '^v', ''); Msi = [string]$j.msi; MsiName = (([string]$j.msi -split '[/?]') | Where-Object { $_ -like '*.msi' } | Select-Object -First 1); Sha = [string]$j.sha256; Notes = [string]$j.notes; Page = [string]$j.page }
         }
         $r = Invoke-RestMethod -Uri "https://api.github.com/repos/$($a.Repo)/releases/latest" -Headers ($h + @{ Accept = 'application/vnd.github+json' }) -UseBasicParsing -TimeoutSec 20
-        $msi = @($r.assets) | Where-Object { $_.name -like $(if ($a.PerUser) { 'AzureVmDeckUser-*.msi' } else { 'AzureVmDeck-*.msi' }) } | Select-Object -First 1
-        if (-not $msi) { return @{ Error = "The latest release ($($r.tag_name)) has no matching MSI attached yet." } }
+        $msi = @($r.assets) | Where-Object { $_.name -like '*.msi' } | Select-Object -First 1
+        if (-not $msi) { return @{ Error = "The latest release ($($r.tag_name)) has no MSI attached yet." } }
         $sha = ''
         $sums = @($r.assets) | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
         if ($sums) {
@@ -1869,9 +1872,9 @@ $script:UpdateWork = {
 function Test-Newer([string]$a, [string]$b) { try { return ([version]$a -gt [version]$b) } catch { return $false } }
 
 function Check-Updates([bool]$manual) {
-    Start-Bg $script:UpdateWork @{ Repo = $script:UpdateRepo; Feed = [string]$script:Prefs.UpdateFeedUrl; PerUser = $script:PerUser } {
+    Start-Bg $script:UpdateWork @{ Repo = $script:UpdateRepo; Feed = [string]$script:Prefs.UpdateFeedUrl } {
         param($r, $c)
-        if ($r.Error) { if ($c.Manual) { [System.Windows.Forms.MessageBox]::Show("Couldn't check for updates.`n`n$($r.Error)", 'Azure VM Deck') | Out-Null }; Log ("Update check: " + $r.Error); return }
+        if ($r.Error) { if ($c.Manual) { [System.Windows.Forms.MessageBox]::Show("Couldn't check for updates.`n`n$($r.Error)", 'VM Deck') | Out-Null }; Log ("Update check: " + $r.Error); return }
         if (Test-Newer $r.Version $script:RunVersion) {
             $script:Update = $r
             if (-not $c.Manual -and $script:Prefs.SkipVersion -eq $r.Version) { Log ("Version {0} is available (you chose to skip it)." -f $r.Version); return }
@@ -1879,15 +1882,15 @@ function Check-Updates([bool]$manual) {
             Log ("Version {0} is available - click the update button in the toolbar." -f $r.Version)
             if ($c.Manual) { Show-UpdateDialog }
         } else {
-            Log ("Azure VM Deck is up to date ({0})." -f $script:RunVersion)
-            if ($c.Manual) { [System.Windows.Forms.MessageBox]::Show("You have the latest version ($script:RunVersion).", 'Azure VM Deck') | Out-Null }
+            Log ("VM Deck is up to date ({0})." -f $script:RunVersion)
+            if ($c.Manual) { [System.Windows.Forms.MessageBox]::Show("You have the latest version ($script:RunVersion).", 'VM Deck') | Out-Null }
         }
     } @{ Manual = $manual }
 }
 
 function Show-UpdateDialog {
     $u = $script:Update; if (-not $u) { return }
-    $f = New-Dialog "Update Azure VM Deck" 520 330
+    $f = New-Dialog "Update VM Deck" 520 330
     $l = New-Object System.Windows.Forms.Label; $l.SetBounds(12, 12, 496, 40); $l.Font = New-Object System.Drawing.Font($l.Font, [System.Drawing.FontStyle]::Bold)
     $l.Text = "Version $($u.Version) is available. You have $script:RunVersion."
     $n = New-Object System.Windows.Forms.TextBox; $n.Multiline = $true; $n.ReadOnly = $true; $n.ScrollBars = 'Vertical'; $n.SetBounds(12, 56, 496, 170)
@@ -1905,7 +1908,7 @@ function Show-UpdateDialog {
 
 function Install-Update {
     $u = $script:Update
-    if (@($script:Sessions).Count -gt 0 -and [System.Windows.Forms.MessageBox]::Show("Azure VM Deck will close to install the update, which ends your open sessions. Continue?", 'Azure VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
+    if (@($script:Sessions).Count -gt 0 -and [System.Windows.Forms.MessageBox]::Show("VM Deck will close to install the update, which ends your open sessions. Continue?", 'VM Deck', 'OKCancel', 'Question') -ne 'OK') { return }
     $script:UpdateBtn.Enabled = $false; $script:UpdateBtn.Text = 'Downloading update...'
     Log ("Downloading {0}..." -f $u.MsiName)
     Start-Bg {
@@ -1918,16 +1921,16 @@ function Install-Update {
             if ($a.Sha -and $hash -ne $a.Sha.ToUpper()) { Remove-Item $out -ErrorAction SilentlyContinue; return @{ Error = 'The download is corrupted (checksum mismatch). Try again later.' } }
             return @{ Path = $out; Verified = [bool]$a.Sha }
         } catch { return @{ Error = $_.Exception.Message } }
-    } @{ Url = $u.Msi; Name = $(if ($u.MsiName) { $u.MsiName } else { "AzureVmDeck-$($u.Version).msi" }); Sha = $u.Sha } {
+    } @{ Url = $u.Msi; Name = $(if ($u.MsiName) { $u.MsiName } else { "VMDeck-$($u.Version).msi" }); Sha = $u.Sha } {
         param($r, $c)
         if ($r.Error) {
             $script:UpdateBtn.Enabled = $true; $script:UpdateBtn.Text = "Update available: $($script:Update.Version)"
-            Log ("Update download failed: " + $r.Error); [System.Windows.Forms.MessageBox]::Show("The update couldn't be downloaded.`n`n$($r.Error)", 'Azure VM Deck') | Out-Null; return
+            Log ("Update download failed: " + $r.Error); [System.Windows.Forms.MessageBox]::Show("The update couldn't be downloaded.`n`n$($r.Error)", 'VM Deck') | Out-Null; return
         }
         Log ("Downloaded {0}{1}. Installing..." -f $r.Path, $(if ($r.Verified) { ' (checksum verified)' } else { '' }))
         $cmd = @"
-try { Start-Process msiexec.exe -ArgumentList '/i "$($r.Path)" /passive /norestart'$(if (-not $script:PerUser) { ' -Verb RunAs' }) -Wait } catch { }
-`$p = Join-Path `$env:$(if ($script:PerUser) { 'LOCALAPPDATA' } else { 'ProgramFiles' }) '$(if ($script:PerUser) { 'Programs\' })Azure VM Deck\AzureVmDeck.ps1'
+try { Start-Process msiexec.exe -ArgumentList '/i "$($r.Path)" /passive /norestart' -Verb RunAs -Wait } catch { }
+`$p = Join-Path `$env:ProgramFiles 'VM Deck\VMDeck.ps1'
 if (Test-Path `$p) { Start-Process powershell.exe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + `$p + '"') }
 "@
         $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
@@ -1938,10 +1941,10 @@ if (Test-Path `$p) { Start-Process powershell.exe -ArgumentList ('-NoProfile -Ex
 }
 
 function Show-About {
-    $f = New-Dialog 'About Azure VM Deck' 440 190
+    $f = New-Dialog 'About VM Deck' 440 190
     $l = New-Object System.Windows.Forms.Label; $l.SetBounds(12, 12, 416, 90)
     $src = if ($script:Prefs.UpdateFeedUrl) { $script:Prefs.UpdateFeedUrl } else { "github.com/$($script:UpdateRepo) (releases)" }
-    $l.Text = "Azure VM Deck $script:RunVersion`n`nAzure VMs, VMs on this PC and other computers.`nUpdates from: $src"
+    $l.Text = "VM Deck $script:RunVersion`n`nAzure VMs, VMs on this PC and other computers.`nUpdates from: $src"
     $chk = New-Object System.Windows.Forms.Button; $chk.Text = 'Check for updates'; $chk.SetBounds(12, 146, 140, 30)
     $gh = New-Object System.Windows.Forms.Button; $gh.Text = 'Open GitHub'; $gh.SetBounds(158, 146, 110, 30)
     $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Close'; $ok.SetBounds(343, 146, 85, 30); $ok.DialogResult = 'Cancel'
@@ -1956,7 +1959,7 @@ function Enter-FullScreen($s) {
     if ($s.LastState -ne 1) { Log ("{0} isn't connected yet." -f $s.Name); return }
     $ocx = $s.Ax.Ocx
     $scr = [System.Windows.Forms.Screen]::FromControl($s.Panel).Bounds
-    Try-Do { $ocx.FullScreenTitle = "$($s.Name) - Azure VM Deck" }
+    Try-Do { $ocx.FullScreenTitle = "$($s.Name) - VM Deck" }
     try { $ocx.FullScreen = $true } catch { Log ("Full screen isn't available: " + $_.Exception.Message); return }
     $w = $scr.Width -band -4; $h = $scr.Height -band -4
     try { $ocx.UpdateSessionDisplaySettings([uint32]$w, [uint32]$h, [uint32]$w, [uint32]$h, [uint32]0, [uint32]$script:ScalePct, [uint32]100) } catch { }
@@ -1972,7 +1975,7 @@ function Show-Session($s) {
 function Open-SessionWindow($s) {
     if ($s.Window) { Show-Session $s; return }
     $w = New-Object System.Windows.Forms.Form
-    $w.Text = "$($s.Name) - Azure VM Deck"; $w.ClientSize = New-Object System.Drawing.Size(1280, 800); $w.StartPosition = 'CenterScreen'; $w.Icon = $script:Form.Icon; $w.Tag = $s
+    $w.Text = "$($s.Name) - VM Deck"; $w.ClientSize = New-Object System.Drawing.Size(1280, 800); $w.StartPosition = 'CenterScreen'; $w.Icon = $script:Form.Icon; $w.Tag = $s
     $w.add_FormClosing({ param($sender, $e) Close-SessionWindow $sender.Tag })
     $hold = New-Object System.Windows.Forms.Panel; $hold.Dock = 'Fill'; $hold.BackColor = [System.Drawing.Color]::Black
     $l = New-Object System.Windows.Forms.Label; $l.Text = "$($s.Name) is open in its own window."; $l.ForeColor = [System.Drawing.Color]::White; $l.AutoSize = $true; $l.Location = New-Object System.Drawing.Point(16, 16)
@@ -2077,7 +2080,7 @@ $script:Form = New-Object System.Windows.Forms.Form
 $script:Form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
 $script:Form.AutoScaleMode = 'Dpi'
 try { $gr = $script:Form.CreateGraphics(); $script:ScalePct = [int][Math]::Round($gr.DpiX / 96 * 100); $gr.Dispose() } catch { }
-$script:Form.Text = "Azure VM Deck $script:Version"; $script:Form.ClientSize = New-Object System.Drawing.Size(1280, 800); $script:Form.StartPosition = 'CenterScreen'
+$script:Form.Text = "VM Deck $script:Version"; $script:Form.ClientSize = New-Object System.Drawing.Size(1280, 800); $script:Form.StartPosition = 'CenterScreen'
 try { $script:Form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon("$env:WINDIR\System32\mstsc.exe") } catch { }
 
 $tool = New-Object System.Windows.Forms.FlowLayoutPanel; $tool.Dock = 'Top'; $tool.AutoSize = $true; $tool.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 0)
@@ -2218,7 +2221,7 @@ $script:Form.add_Shown({
     if ($script:LocalLoadErr) { Log $script:LocalLoadErr }
     Check-Updates $false
     if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
-        $a = [System.Windows.Forms.MessageBox]::Show("The Azure CLI isn't installed. Install it now? (Windows asks for admin rights.)`n`nReopen Azure VM Deck when it finishes.", 'Azure VM Deck', 'YesNo', 'Question')
+        $a = [System.Windows.Forms.MessageBox]::Show("The Azure CLI isn't installed. Install it now? (Windows asks for admin rights.)`n`nReopen VM Deck when it finishes.", 'VM Deck', 'YesNo', 'Question')
         if ($a -eq 'Yes') { Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -Command winget install --exact --id Microsoft.AzureCLI --accept-source-agreements --accept-package-agreements; Read-Host Done - press Enter' }
         Log 'Azure CLI not found.'
         return
@@ -2232,7 +2235,7 @@ $script:Form.add_FormClosing({ param($sender, $e)
         $why = @()
         if ($n) { $why += "This disconnects $n open session(s). The VMs keep running." }
         if ($on) { $why += "$on VM(s) on this PC keep running in the background, using memory. Shut them down first if you don't want that." }
-        if ($why.Count -and [System.Windows.Forms.MessageBox]::Show("Quit Azure VM Deck?`n`n" + ($why -join "`n`n"), 'Azure VM Deck', 'OKCancel', 'Question') -ne 'OK') { $e.Cancel = $true; return }
+        if ($why.Count -and [System.Windows.Forms.MessageBox]::Show("Quit VM Deck?`n`n" + ($why -join "`n`n"), 'VM Deck', 'OKCancel', 'Question') -ne 'OK') { $e.Cancel = $true; return }
     }
     foreach ($s in @($script:Sessions)) { $s.Closing = $true; try { if ($s.Ax.Ocx.Connected -ne 0) { $s.Ax.Ocx.Disconnect() } } catch { }; Stop-Tunnel $s }
     $pump.Stop(); $auto.Stop(); $thumbs.Stop()
