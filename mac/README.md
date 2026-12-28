@@ -1,8 +1,14 @@
-# VM Deck
+# VM Deck for Mac
 
-The Mac app for all your VMs: Azure VMs, other computers, and VMs that run on this Mac. List, start, stop, restart and connect, with sessions in tabs, side by side, in an overview, in their own window or full screen. It's the Mac counterpart of [VM Deck for Windows](../README.md).
+**[Download for Mac](https://github.com/vneculcea/vm-deck/releases/download/mac-v2.0.0/VM-Deck-2.0.0.pkg)**
 
-Needs an Apple silicon Mac with macOS 15 or later. Azure VMs also need the Azure CLI (`brew install azure-cli`); VMs on this Mac need nothing else.
+## Get started
+
+1. Open the file you downloaded. macOS blocks it the first time: open **System Settings > Privacy & Security** and choose **Open Anyway**.
+2. Install it just for you (no admin password) or for everyone on the Mac.
+3. Open **VM Deck** and sign in to Azure. This needs the Azure CLI (`brew install azure-cli`). VMs on this Mac and other computers don't need it.
+
+You need an Apple silicon Mac with macOS 15 or later.
 
 ## VMs on this Mac
 
@@ -11,7 +17,6 @@ Needs an Apple silicon Mac with macOS 15 or later. Azure VMs also need the Azure
 - For Windows, choose **Pro** in setup. Remote Desktop is turned on during installation, so the VM later opens as a Remote Desktop tab that resizes and shares the clipboard. Windows Home stays on the VM's own screen.
 - Network and display drivers are on a second disc that Windows setup reads by itself.
 - VMs keep running if you quit VM Deck. Deleting a VM moves it to the Trash.
-- They are kept in `~/Library/Application Support/AzureVmDeck/vms`.
 
 ## Azure and other computers
 
@@ -25,17 +30,12 @@ Needs an Apple silicon Mac with macOS 15 or later. Azure VMs also need the Azure
 - Command+C, V, X, A, Z and similar are sent as Ctrl. Command alone opens Start.
 - Control+Option+Return switches full screen.
 
-## Install
-
-Open `VM Deck <version>.pkg` and choose to install it just for you (no admin password) or for everyone on the Mac.
-
-> The app isn't signed with an Apple Developer ID yet, so macOS blocks it the first time on other Macs. To allow it, open **System Settings > Privacy & Security** and choose **Open Anyway**.
-
 ## Not tested yet
 
 Linux VMs, Entra ID sign-in and Azure Bastion against real Azure resources.
 
-## Build
+<details>
+<summary>For developers</summary>
 
     scripts/build-engine.sh                               # FreeRDP (needs cmake, openssl@3, jansson)
     python3 scripts/get-engine-packages.py DOWNLOADS      # QEMU and swtpm packages from Homebrew
@@ -47,3 +47,5 @@ Linux VMs, Entra ID sign-in and Azure Bastion against real Azure resources.
 FIRMWARE is Debian 13's `qemu-efi-aarch64` package, unpacked.
 
 The app is signed for local use only. To share it, sign the engine, app and installer with an Apple Developer ID (`SIGN_ID`, `INSTALLER_SIGN_ID`) and have Apple notarize the installer.
+
+</details>
