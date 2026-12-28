@@ -1,6 +1,6 @@
-# Azure VM Deck
+# VM Deck
 
-A Windows desktop app that lists the Azure virtual machines you can access, lets you start, stop (deallocate) and restart them, and opens Remote Desktop sessions in tabs inside the app. It also creates and runs Windows 11 and Linux VMs on the PC itself.
+Formerly Azure VM Deck. A Windows desktop app that lists the Azure virtual machines you can access, lets you start, stop (deallocate) and restart them, and opens Remote Desktop sessions in tabs inside the app. It also creates and runs Windows 11 and Linux VMs on the PC itself.
 
 > **On a Mac?** [VM Deck for Mac](mac/README.md) does the same on Apple silicon Macs. The rest of this page is about the Windows app.
 
@@ -36,10 +36,9 @@ Each person signs in with their own Azure account, so they see the VMs they have
 
 ## Install
 
-1. Download the latest `AzureVmDeck-<version>.msi` from [Releases](../../releases).
-   No admin rights? Download `AzureVmDeckUser-<version>.msi` instead: it installs just for you. Use one or the other, not both.
-2. Run it. `AzureVmDeck` asks for admin rights, because it installs for all users of the PC.
-3. Open **Azure VM Deck** from the Start menu or the desktop, then click **Accounts... → Sign in**.
+1. Download the latest `VMDeck-<version>.msi` from [Releases](../../releases).
+2. Run it. Admin rights are needed, because it installs for all users of the PC. It replaces Azure VM Deck 1.x and keeps your settings.
+3. Open **VM Deck** from the Start menu or the desktop, then click **Accounts... → Sign in**.
 
 The app needs the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli-windows). If it's missing, the app offers to install it.
 
@@ -88,8 +87,7 @@ To build it yourself on Linux:
 
 ```bash
 sudo apt-get install -y wixl
-wixl -a x64 -o AzureVmDeck.msi installer/AzureVmDeck.wxs
-wixl -a x64 -o AzureVmDeckUser.msi installer/AzureVmDeckUser.wxs
+wixl -a x64 -o VMDeck.msi installer/AzureVmDeck.wxs
 ```
 
 ## Project layout
@@ -97,7 +95,6 @@ wixl -a x64 -o AzureVmDeckUser.msi installer/AzureVmDeckUser.wxs
 ```
 src/AzureVmDeck.ps1          The app (PowerShell + WinForms; runs az in the background)
 installer/AzureVmDeck.wxs    MSI for all users of the PC (x64, Start menu + desktop shortcuts)
-installer/AzureVmDeckUser.wxs  MSI for one user, without admin rights
 installer/AzureVmDeck.ico    App icon
 mac/                         VM Deck for Mac (Swift, FreeRDP and QEMU), with its own README and build scripts
 ```
